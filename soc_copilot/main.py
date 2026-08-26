@@ -74,6 +74,15 @@
     # Copy a local JSONL history into shared memory (HISTORY_BACKEND=
     # elastic). Idempotent: re-running imports nothing twice.
     uv run soc-copilot --migrate-memory [--dry-run]
+
+    # Import the DETECTION RULE inventory from Kibana's detection engine
+    # to data/rules/, so coverage has something to diff against.
+    uv run soc-copilot --import-rules
+
+    # What the estate watches for, and what it only CLAIMS to watch for:
+    # four evidence states over the techniques tracked adversary groups
+    # actually use, plus the rules that have never fired.
+    uv run soc-copilot --coverage-report
 """
 import argparse
 import asyncio
@@ -121,7 +130,9 @@ USAGE = (
     "  soc-copilot --export-case [ALERT_ID]\n"
     "  soc-copilot --rotate-history [DAYS] [--dry-run] [--include-human-records]\n"
     "  soc-copilot --memory-status\n"
-    "  soc-copilot --migrate-memory [--dry-run]"
+    "  soc-copilot --migrate-memory [--dry-run]\n"
+    "  soc-copilot --import-rules\n"
+    "  soc-copilot --coverage-report"
 )
 
 
@@ -439,6 +450,79 @@ def _print_rejected_rulings(rejected: list[dict]) -> None:
         log.warning(
             "  %s: %s (thehive id %s)", r["alert_id"], why, r.get("thehive_id")
         )
+
+
+async def _run_import_rules(source=None) -> None:
+    """Pull the detection-rule inventory from Kibana into a snapshot.
+
+    A snapshot rather than a live query on every report, for the same
+    reason the reputation cassette exists: a coverage map that silently
+    changes because someone toggled a rule between two runs is a document
+    nobody can act on. The file records when it was taken and the report
+    says how old it is.
+
+    The snapshot is the product; the counts on stdout are the receipt for
+    it, and the caveat about unmapped rules is narration through the
+    logger.
+    """
+    from .rules import KibanaRuleSource, write_snapshot
+
+    try:
+        source = source or KibanaRuleSource()
+        rules = await source.fetch()
+    except RuntimeError as e:
+        log.error("%s", e)
+        sys.exit(1)
+
+    from .rules import SNAPSHOT_PATH
+
+    path = write_snapshot(rules, SNAPSHOT_PATH, source_url=source.url)
+    enabled = sum(1 for r in rules if r.enabled)
+    mapped = sum(1 for r in rules if r.techniques)
+    print(f"Imported {len(rules)} rule(s) -> {path}")
+    print(f"  {enabled} enabled, {len(rules) - enabled} disabled")
+    print(f"  {mapped} carry an ATT&CK mapping, "
+          f"{len(rules) - mapped} carry none")
+    rejected = sum(len(r.rejected_claims) for r in rules)
+    if rejected:
+        # Values that sat where a technique id should be and are not one
+        # (a tactic id, a technique NAME, converter output). They were
+        # dropped rather than counted — a row for a technique that does
+        # not exist would inflate the headline percentages — and dropped
+        # silently is how an operator ships a mapping that maps nothing.
+        log.warning(
+            "%d value(s) in threat blocks are not technique ids and were "
+            "not counted (e.g. %s). Fix the mappings in Kibana if these "
+            "were meant to be claims.",
+            rejected,
+            ", ".join(sorted({
+                c for r in rules for c in r.rejected_claims
+            })[:3]),
+        )
+    if mapped < len(rules):
+        # A rule with no mapping cannot contribute to any technique's
+        # state, so it is invisible to the coverage map while being very
+        # much part of the estate. Better said than discovered.
+        log.info(
+            "%d rule(s) have no ATT&CK mapping and so cannot make any "
+            "technique CONFIRMED, FIRING or WRITTEN. They still appear "
+            "in the never-fired list.", len(rules) - mapped,
+        )
+
+
+async def _run_coverage_report() -> None:
+    """Diff the detection inventory against the desk's own record."""
+    from .coverage import build_coverage, render_coverage
+    from .history import open_store
+    from .rules import SNAPSHOT_PATH, load_sigma_rules, read_snapshot
+
+    # Passed rather than defaulted, so the path is resolved when the
+    # command runs instead of when the module was imported.
+    deployed, meta = read_snapshot(SNAPSHOT_PATH)
+    report = build_coverage(
+        open_store(), deployed, load_sigma_rules(), snapshot=meta
+    )
+    print(render_coverage(report))
 
 
 async def _run_memory_status(store=None) -> None:
@@ -917,7 +1001,8 @@ def _parse_args(argv: list[str]) -> tuple[str, argparse.Namespace]:
         )
         return "migrate-memory", p.parse_args(rest)
 
-    if cmd in ("--sync-feedback", "--scorecard", "--memory-status"):
+    if cmd in ("--sync-feedback", "--scorecard", "--memory-status",
+               "--import-rules", "--coverage-report"):
         _p(cmd).parse_args(rest)  # accepts nothing; rejects stray args
         return cmd.lstrip("-"), argparse.Namespace()
 
@@ -1817,6 +1902,10 @@ async def _dispatch(command: str, args: argparse.Namespace) -> None:
         await _run_scorecard()
     elif command == "memory-status":
         await _run_memory_status()
+    elif command == "import-rules":
+        await _run_import_rules()
+    elif command == "coverage-report":
+        await _run_coverage_report()
     elif command == "migrate-memory":
         await _run_migrate_memory(args)
     elif command == "tuning-report":

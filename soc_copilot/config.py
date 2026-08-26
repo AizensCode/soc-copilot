@@ -68,6 +68,10 @@ class Settings:
     ELASTIC_API_KEY: str | None = None
     ELASTIC_ALERTS_INDEX: str = ".alerts-security.alerts-default"
     ELASTIC_RESULTS_INDEX: str = "soc-copilot-investigations"
+    # Kibana, for the DETECTION RULE inventory (--import-rules). A
+    # different host and API from ELASTIC_URL: detection rules are saved
+    # objects behind Kibana, not documents in an index. Optional.
+    KIBANA_URL: str | None = None
     # Raw event telemetry the agentic search_internal_logs tool queries to
     # answer "did this actually happen?" pivots. Optional; the tool
     # degrades gracefully when unset.
@@ -110,6 +114,7 @@ class Settings:
             "VIRUSTOTAL_KEY": os.environ.get("VIRUSTOTAL_API_KEY"),
             "URLSCAN_KEY": os.environ.get("URLSCAN_API_KEY"),
             "ELASTIC_URL": os.environ.get("ELASTIC_URL"),
+            "KIBANA_URL": os.environ.get("KIBANA_URL"),
             "ELASTIC_API_KEY": os.environ.get("ELASTIC_API_KEY"),
             "THEHIVE_URL": os.environ.get("THEHIVE_URL"),
             "THEHIVE_API_KEY": os.environ.get("THEHIVE_API_KEY"),

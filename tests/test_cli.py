@@ -572,3 +572,136 @@ async def test_migrate_memory_says_out_loud_what_it_claimed(
         )
     assert "claimed for 'host-a'" in caplog.text
     assert "imported 1" in capsys.readouterr().out
+
+
+# --- the detection inventory -------------------------------------------------
+
+
+@pytest.mark.parametrize("command", ["--import-rules", "--coverage-report"])
+def test_the_inventory_commands_take_no_arguments(command):
+    name, _ = _parse_args([command])
+    assert name == command.lstrip("-")
+    with pytest.raises(SystemExit):
+        _parse_args([command, "30"])
+
+
+@pytest.mark.parametrize("command", ["--import-rules", "--coverage-report"])
+def test_the_inventory_commands_are_in_the_usage_text(command):
+    from soc_copilot.main import USAGE
+
+    assert command in USAGE
+
+
+async def test_import_rules_reports_what_it_took(
+    tmp_path, monkeypatch, capsys, caplog
+):
+    """Including the rules that carry no ATT&CK mapping: those cannot
+    make any technique CONFIRMED, FIRING or WRITTEN, so they are
+    invisible to the coverage map while being very much part of the
+    estate."""
+    import logging
+
+    import soc_copilot.rules as rules_mod
+    from soc_copilot.main import _run_import_rules
+    from soc_copilot.rules import DetectionRule
+
+    monkeypatch.setattr(rules_mod, "SNAPSHOT_PATH", tmp_path / "rules.json")
+
+    class _Source:
+        url = "https://kibana.test:5601"
+
+        async def fetch(self):
+            return [
+                DetectionRule("r1", "Mapped", "elastic", True,
+                              techniques=["T1110"]),
+                DetectionRule("r2", "Unmapped", "elastic", True),
+                DetectionRule("r3", "Off", "elastic", True, enabled=False),
+            ]
+
+    with caplog.at_level(logging.INFO, logger="soc_copilot"):
+        await _run_import_rules(source=_Source())
+    out = capsys.readouterr().out
+    assert "Imported 3 rule(s)" in out
+    assert "2 enabled, 1 disabled" in out
+    assert "1 carry an ATT&CK mapping" in out
+    assert "no ATT&CK mapping" in caplog.text
+
+
+async def test_import_rules_exits_when_kibana_is_not_configured(
+    monkeypatch, caplog
+):
+    import logging
+
+    import soc_copilot.rules as rules_mod
+    from soc_copilot.main import _run_import_rules
+
+    monkeypatch.setattr(
+        rules_mod, "settings",
+        type("S", (), {"KIBANA_URL": None, "ELASTIC_API_KEY": None})(),
+    )
+    with caplog.at_level(logging.ERROR, logger="soc_copilot"):
+        with pytest.raises(SystemExit):
+            await _run_import_rules()
+    assert "KIBANA_URL" in caplog.text
+
+
+async def test_coverage_report_reads_the_snapshot_the_import_wrote(
+    tmp_path, monkeypatch, capsys
+):
+    """The two commands have to agree about where the inventory lives —
+    a report silently reading a different path would draw its refusal
+    over a perfectly good import."""
+    import soc_copilot.rules as rules_mod
+    from soc_copilot.history import AlertHistoryStore
+    from soc_copilot.main import _run_coverage_report, _run_import_rules
+    from soc_copilot.rules import DetectionRule
+
+    snapshot = tmp_path / "rules.json"
+    monkeypatch.setattr(rules_mod, "SNAPSHOT_PATH", snapshot)
+    store = AlertHistoryStore(tmp_path / "investigations.jsonl")
+    monkeypatch.setattr(
+        "soc_copilot.history.open_store", lambda *a, **k: store
+    )
+
+    class _Source:
+        url = "https://kibana.test:5601"
+
+        async def fetch(self):
+            return [DetectionRule("r1", "Kerberoasting", "elastic", True,
+                                  techniques=["T1558.003"])]
+
+    await _run_import_rules(source=_Source())
+    capsys.readouterr()
+    await _run_coverage_report()
+    out = capsys.readouterr().out
+    assert "No deployed rule inventory" not in out
+    assert "WRITTEN" in out and "T1558.003" in out
+
+
+async def test_import_rules_says_when_threat_blocks_carry_junk(
+    tmp_path, monkeypatch, caplog, capsys
+):
+    """A tactic id or a technique name where an id should be is dropped
+    rather than counted — and dropped silently is how an operator ships
+    a mapping that maps nothing."""
+    import logging
+
+    import soc_copilot.rules as rules_mod
+    from soc_copilot.main import _run_import_rules
+    from soc_copilot.rules import DetectionRule
+
+    monkeypatch.setattr(rules_mod, "SNAPSHOT_PATH", tmp_path / "rules.json")
+
+    class _Source:
+        url = "https://kibana.test:5601"
+
+        async def fetch(self):
+            return [DetectionRule(
+                "r1", "Mapped", "elastic", True, techniques=["T1110"],
+                rejected_claims=["TA0006", "CREDENTIAL ACCESS"],
+            )]
+
+    with caplog.at_level(logging.WARNING, logger="soc_copilot"):
+        await _run_import_rules(source=_Source())
+    assert "not technique ids" in caplog.text
+    assert "TA0006" in caplog.text

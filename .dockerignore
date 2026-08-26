@@ -7,6 +7,10 @@
 # bind-mounts its own).
 data/history/
 data/evals/calibration/
+# The imported detection-rule inventory describes a real SIEM — rule
+# names, index patterns, Kibana object ids. An image layer is forever;
+# a deployment imports its own.
+data/rules/
 
 # Build/runtime noise.
 .git/

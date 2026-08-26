@@ -72,10 +72,11 @@ framing sets every rule below.
 
 The scope boundary, stated rather than blurred: this reports on
 detections that FIRED. It cannot see an attack that no rule caught, and
-absence of alerts is not evidence of coverage. There is no detection
-inventory in this repo to diff against, so nothing here is an ATT&CK
+absence of alerts is not evidence of coverage. Nothing here is an ATT&CK
 coverage map — the technique table at the end is a record of what this
-desk confirmed, which is a different claim.
+desk confirmed, which is a different claim. The map itself lives in
+soc_copilot/coverage.py, which reads the rule INVENTORY (the half this
+module has no access to) and diffs it against the same record.
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -840,7 +841,8 @@ def render_tuning_report(report: TuningReport) -> str:
             "CONFIRMED TECHNIQUES — what the detections above actually "
             "caught, analyst-ruled, over the whole store. A record of what "
             "fired, NOT a coverage map: this cannot see an attack no rule "
-            "detected."
+            "detected. For that, `--coverage-report` diffs the rule "
+            "inventory against this same record."
         )
         for technique, count, sources in techniques:
             lines.append(

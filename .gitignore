@@ -23,4 +23,9 @@ last_run_debug.json
 # Calibration reports are point-in-time measurement output (live model),
 # not committed test input like the cassette. Snapshot deliberately via --out.
 data/evals/calibration/
+# The imported detection-rule inventory describes somebody's real SIEM —
+# rule names, index patterns, Kibana object ids. Environment state, not
+# source, and the coverage report REFUSES to draw a map without it rather
+# than shipping a fake one to fill the gap.
+data/rules/
 .coverage

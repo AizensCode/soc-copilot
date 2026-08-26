@@ -4,8 +4,8 @@ What the unattended deployment does, what it touches, and what to do
 when it makes noise. This document covers the `--watch` service; the
 one-shot CLI commands (`--scorecard`, `--digest`, `--sync-feedback`,
 `--tuning-report`, `--propose-inventory`, `--memory-status`,
-`--migrate-memory`, single-alert runs) need nothing beyond a shell in the
-same directory.
+`--migrate-memory`, `--import-rules`, `--coverage-report`, single-alert
+runs) need nothing beyond a shell in the same directory.
 
 ## What the process is
 
@@ -29,6 +29,7 @@ calibration story is the evidence trail).
 | `data/history/created_alerts.jsonl` | provenance ledger of TheHive alerts it opened | append-only |
 | `data/history/watch_progress.jsonl` | the watch loop claiming (`started`) and finishing (`completed`) each alert | append-only |
 | `data/history/archive/<stamp>/` | records aged out by `--rotate-history` | written only by that command |
+| `data/rules/elastic_rules.json` | the imported detection-rule inventory | written only by `--import-rules`; gitignored |
 | Elastic memory index (shared memory only) | investigation records and analyst rulings, when `HISTORY_BACKEND=elastic` | remote; replaces the first two rows above |
 | Elastic results index | investigation docs, analyst-ruling annotations | remote |
 | Elastic **alerts** index | status updates (acknowledged/closed) on worked alerts | remote |
@@ -562,6 +563,97 @@ entry is only a pointer to a `hosts` entry and grants the bare role
 `DAYS` bounds the evidence, never the refusals: an entity an analyst has
 ever confirmed is refused whatever window you pass, because an inventory
 entry does not expire the way a report does.
+
+## Knowing what you are not watching
+
+`--tuning-report` reads detections that fired. It cannot see a rule that
+never fired or a technique nothing is watching, and it says so. These two
+commands are the other half.
+
+    soc-copilot --import-rules          # needs KIBANA_URL + ELASTIC_API_KEY
+    soc-copilot --coverage-report
+
+The import reads Kibana's detection engine — **Kibana, not
+Elasticsearch**: detection rules are saved objects behind Kibana's API,
+not documents in an index, so `KIBANA_URL` is its own setting and usually
+a different host from `ELASTIC_URL`. The key needs read on the detection
+engine (`securitySolution` read is enough); nothing here writes to
+Kibana.
+
+It writes a snapshot to `data/rules/elastic_rules.json` rather than
+querying live on every report, for the same reason the reputation
+cassette exists: a coverage map that changes because somebody toggled a
+rule between two runs is a document nobody can act on. The snapshot
+records when it was taken and the report prints that date. **Re-import
+before you act on the map**; there is deliberately no expiry that would
+quietly refuse to run.
+
+The snapshot is gitignored. It describes your SIEM — rule names, index
+patterns, Kibana object ids — and it is environment state, not source.
+
+### Reading the report
+
+Four states, and the second and third are the ones to read carefully:
+
+| State | Means |
+|---|---|
+| CONFIRMED | a deployed, enabled rule claiming exactly this ONE technique has fired here, and an analyst ruled one of those firings a true positive |
+| FIRING | a rule claims it and has fired, but nothing it caught was ever confirmed |
+| WRITTEN | a rule claims it and has **never fired here** — not coverage |
+| BLIND | nothing enabled and deployed claims it |
+
+A **disabled** rule counts BLIND, not WRITTEN: switched off and absent
+are the same thing at the moment an attacker uses the technique.
+
+**WRITTEN is the number to act on.** A rule that has never fired may be
+mis-scoped, pointed at an index that no longer exists, or quietly broken,
+and nothing here can tell those apart from one that has simply never been
+exercised. The `RULES THAT HAVE NEVER FIRED` list names them.
+
+`CONFIRMED AT RULE LEVEL ONLY` lists techniques held at FIRING although
+their claiming rule caught something an analyst confirmed — the rule
+claims several techniques, and a confirmation is per alert, so the
+record cannot say which claim it validated. Narrow the rule's ATT&CK
+mapping in Kibana and the next confirmation lands on a technique.
+
+`AMBIGUOUS NAMES` lists enabled rules whose display name is shared with
+any other deployed rule — enabled or not, because a disabled original's
+historical firings still sit under the name its enabled clone now
+carries. Alerts carry only the name, so firings under a shared one
+cannot be attributed to a specific rule; their techniques are capped at
+WRITTEN until the rules are renamed in Kibana — which is where this is
+fixable.
+
+`CLAIM DISPROVEN IN THE FIELD` is the sharpest line in the report: a
+rule claims the technique, an analyst confirmed the technique actually
+happening, and the claiming rule never fired. The attack occurred and
+something else caught it. Fix that rule first.
+
+`FIRING, NOT INVENTORIED` means alerts are arriving from a detection the
+import does not know. Either the snapshot is stale, or something outside
+the detection engine is generating alerts — a correlation search in
+another product, a scheduled query — and that detection is invisible to
+every state above.
+
+`CAUGHT WITHOUT A CLAIM` is the desk finding its own gaps: techniques the
+copilot mapped onto alerts an **analyst** confirmed, where nothing
+deployed claims the technique. It is the only place the model's ATT&CK
+mapping is used at all, and it can only open a gap, never close one.
+
+### What the map does not say
+
+- **BLIND means "nothing this import can see claims it"**, not "nothing
+  is watching". A detection living outside the detection engine does not
+  appear.
+- The denominator is the 492 techniques tracked adversary groups have
+  used, not all of ATT&CK. The report prints this above the percentages.
+- The Sigma rules in `data/sigma/` are **not deployed** and never count
+  as coverage. Where they matched real alerts on techniques the estate is
+  blind to, they appear as `RECOGNISABLE, NOT DEPLOYED` — a shortlist of
+  detections already written and known to fire on your data, which is a
+  reason to deploy something rather than evidence that anything is.
+- With no snapshot imported, **no map is drawn at all**. Every technique
+  would read BLIND, which is a fact about the import.
 
 ## Tuning the detections
 
