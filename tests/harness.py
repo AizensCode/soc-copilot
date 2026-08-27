@@ -40,4 +40,11 @@ def make_copilot(
     registry = default_registry().replacing(*cassette.tools(), *extra_replacing)
     if "search_internal_logs" not in {t.name for t in extra_replacing}:
         registry = registry.without("search_internal_logs")
+    # scan_url_live joins default_registry() when the developer's .env sets
+    # URLSCAN_SUBMIT=true — and it makes a LIVE urlscan.io submission the
+    # cassette cannot model (its POST /scan/ is a loud CassetteMiss, not a
+    # replay). The eval never submits URLs, so drop it unconditionally: an
+    # opted-in operator running the free suite must not fire a real scan.
+    if "scan_url_live" in {t.name for t in registry.all()}:
+        registry = registry.without("scan_url_live")
     return SOCCopilot(history_store=store, tools=registry)

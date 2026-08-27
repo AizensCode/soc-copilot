@@ -179,6 +179,13 @@ _TECHNIQUE_ACTIONS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
 # match.
 _SUBJECT_KEYS = ("ipAddress", "hash", "domain")
 
+# Tools whose payload names a subject but is not a reputation of it. A
+# sandbox behaviour digest carries the detonated hash plus every host
+# and address the sandbox reached — the sandbox's own operating system
+# included — and none of that is a verdict about anything. It must never
+# be the basis of a block, however the hash-keyed branch below evolves.
+_NON_REPUTATION_TOOLS = frozenset({"check_file_behavior", "scan_url_live"})
+
 
 @dataclass(frozen=True)
 class _Reputation:
@@ -207,7 +214,7 @@ def _reputations(evidence: list[Evidence]) -> list[_Reputation]:
     """
     out: list[_Reputation] = []
     for item in evidence or ():
-        if not item.success:
+        if not item.success or item.source_tool in _NON_REPUTATION_TOOLS:
             continue
         for key in _SUBJECT_KEYS:
             subject = item.raw_data.get(key)

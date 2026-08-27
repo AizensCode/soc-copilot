@@ -655,6 +655,67 @@ mapping is used at all, and it can only open a gap, never close one.
 - With no snapshot imported, **no map is drawn at all**. Every technique
   would read BLIND, which is a fact about the import.
 
+## Evidence from somewhere else
+
+Two tools bring in what a file or a link did when someone *else* ran
+it. Neither is your sandbox, and the output says so every time.
+
+**Sandbox behaviour for a known hash.** For every hash VirusTotal's
+reputation lookup finds, the copilot now also fetches the sandbox
+behaviour summary and records a second evidence entry
+(`check_file_behavior`). Read its grade before its contents:
+
+| Grade | Means |
+|---|---|
+| high | the detonation reached an address or host THIS alert names, or dropped a file this alert saw (`alert_overlap`) — the file's behaviour is tied to this host |
+| medium | the sandboxes were confident the file is malicious, or an IDS signature fired on its traffic — the file is bad; whether it ran here is still the question |
+| low | a report with nothing tying it here (EICAR looks like this: contradictory labels at confidence 5), or no report at all — which is **not** a clean bill |
+
+The hosts and addresses listed are what the sandbox reached, and that
+includes the sandbox's own operating system phoning home; the lists are
+capped and say how much was cut (`hosts_total`). The ATT&CK techniques
+in the digest are sandbox signature heuristics about the file, not
+observations from your environment — the copilot is told the same
+thing, and the coverage map never counts them.
+
+Quota: this doubles VirusTotal calls per known hash (the free tier is 4
+per minute, 500 per day). A hash the reputation call could not find is
+not looked up again. A behaviour lookup that FAILS (rate limit, 5xx) is
+recorded as an unanswered lookup, and an unanswered lookup blocks
+autonomous closure like any other — an alert with a known hash then
+waits for a human, which is the intended direction.
+
+**Live URL scans.** `scan_url_live` asks URLScan to fetch a URL now and
+waits for the landing page. It is OFF by default because it acts on the
+internet: URLScan's fetch tells whoever built the link that it was
+opened, the result is published, and quota is spent. To enable it:
+
+    URLSCAN_SUBMIT=true
+    URLSCAN_VISIBILITY=unlisted     # public | unlisted | private
+
+With it on, the agentic mode may spend up to two minutes of one turn
+waiting for a scan; phase one never submits anything. A deterministic
+policy runs before every submission and refuses, with the rule named in
+the output (`submitted: false`, `rule: ...`):
+
+| Rule | Refuses |
+|---|---|
+| scheme / too_long / malformed | not an http(s) URL anyone could have sent |
+| userinfo | `user@host` in the authority — a credential or an identity handed to a third party |
+| internal | `.internal`, `.corp`, `.local`, a bare hostname, a private / loopback / link-local address |
+| inventoried | a host or IP in `data/asset_context.json` (hosts, sanctioned mail senders and their relays) — check it internally instead |
+| recipient_token | an email address in the URL, plain, percent-encoded or base64 — opening it confirms a live mailbox and burns the link |
+
+An opaque per-recipient token (`?id=8f3a9c…`) is indistinguishable from
+a session id and is NOT caught. Turning the tool on accepts that. A
+refusal is an answer, not a failure: it does not mark the investigation
+blind. URLScan's own "DNS error" (the host does not resolve) is reported
+the same way — it is a fact about the URL.
+
+Neither tool ever becomes a containment action: the sandbox's contacted
+hosts and the scanned page's IP are evidence to read, and `actions.py`
+skips both tools by name however their payload is shaped.
+
 ## Tuning the detections
 
     soc-copilot --tuning-report [DAYS]

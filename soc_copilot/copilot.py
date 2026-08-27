@@ -27,12 +27,14 @@ from .pricing import estimate_cost
 from .prompts.agentic import AGENTIC_SYSTEM_PROMPT
 from .prompts.system import SYSTEM_PROMPT
 from .routing import should_promote
+from .sandbox import describe_behavior, grade_behavior, ground, overlap_with_alert
 from .sigma import match_sigma_rules
 from .tools.abuseipdb import AbuseIPDBTool
 from .tools.base import ToolResult
 from .tools.registry import ToolRegistry, default_registry
 from .tools.urlscan import URLScanTool
 from .tools.virustotal import VirusTotalTool
+from .tools.vt_behavior import VTBehaviorTool
 
 # The model occasionally emits schema-invalid Investigation JSON (observed on
 # claude-sonnet-5: a bare placeholder string where a Pivot object belongs).
@@ -81,6 +83,9 @@ class SOCCopilot:
         # omits a reputation tool.
         self.ip_tool = self.tools.get("check_ip_reputation") or AbuseIPDBTool()
         self.hash_tool = self.tools.get("check_file_hash") or VirusTotalTool()
+        self.behavior_tool = (
+            self.tools.get("check_file_behavior") or VTBehaviorTool()
+        )
         self.domain_tool = (
             self.tools.get("check_domain_reputation") or URLScanTool()
         )
@@ -342,10 +347,40 @@ class SOCCopilot:
             result = await self.ip_tool.execute(ip=ip)
             evidence.append(self._ip_result_to_evidence(result, ip))
 
-        # Route hashes to VirusTotal
+        # Route hashes to VirusTotal — reputation first, then what the
+        # file DID in a sandbox, but only for a hash VirusTotal knows: a
+        # 404 on the reputation call would 404 again on behaviour and cost
+        # a quota unit to say so. An alert often lists md5+sha1+sha256 of
+        # ONE file; the reputation report tells us so (its own hash forms),
+        # so behaviour is fetched once per distinct file, and all forms are
+        # excluded from the overlap check (a sample dropping a copy of
+        # itself is not a link to anything).
+        fetched_behavior: set[str] = set()
         for file_hash in alert.indicators.get("hashes", []):
             result = await self.hash_tool.execute(file_hash=file_hash)
             evidence.append(self._hash_result_to_evidence(result, file_hash))
+            if not (result.success and result.data.get("found")):
+                continue
+            forms = {
+                h.lower()
+                for h in (
+                    file_hash,
+                    result.data.get("sha256"),
+                    result.data.get("sha1"),
+                    result.data.get("md5"),
+                )
+                if isinstance(h, str) and h
+            }
+            canonical = (result.data.get("sha256") or file_hash).lower()
+            if canonical in fetched_behavior:
+                continue  # same file under another hash form — already have it
+            fetched_behavior.add(canonical)
+            behavior = await self.behavior_tool.execute(file_hash=file_hash)
+            evidence.append(
+                self._behavior_result_to_evidence(
+                    behavior, file_hash, alert, exclude_hashes=forms
+                )
+            )
 
         # Route domains to URLScan
         for domain in alert.indicators.get("domains", []):
@@ -428,6 +463,68 @@ class SOCCopilot:
             raw_data=result.data,
             confidence=confidence,
         )
+
+    def _behavior_result_to_evidence(
+        self,
+        result: ToolResult,
+        file_hash: str,
+        alert: Alert,
+        exclude_hashes: set[str] | None = None,
+    ) -> Evidence:
+        """A detonation digest, graded by what ties it to THIS alert.
+
+        The overlap between the sandbox's footprint and the alert's own
+        indicators is computed here, deterministically, and stored FIRST
+        in raw_data so the model reads it before the digest it qualifies.
+        `exclude_hashes` is every hash form of the detonated file, so a
+        sample that drops a copy of itself is excluded whichever form the
+        alert happened to list. See soc_copilot/sandbox.py for why the
+        grade is `high` only on a specific overlap, never on a label alone.
+        """
+        if not result.success:
+            return Evidence(
+                source_tool=result.tool_name,
+                claim=f"Failed to fetch sandbox behaviour for {file_hash}: {result.error}",
+                raw_data={"error": result.error},
+                confidence="low",
+                success=False,
+            )
+        overlap = overlap_with_alert(
+            result.data.get("iocs") or {}, alert,
+            exclude_hash=file_hash, exclude_hashes=exclude_hashes,
+        )
+        return Evidence(
+            source_tool=result.tool_name,
+            claim=describe_behavior(file_hash, result.data, overlap),
+            raw_data=ground(result.data, overlap),
+            confidence=grade_behavior(result.data, overlap),
+        )
+
+    @staticmethod
+    def _ground_tool_result(result: ToolResult, alert: Alert) -> ToolResult:
+        """Attach to a tool result the one fact only the copilot can add.
+
+        The agentic model chooses what to look up, but it cannot be the
+        one to say whether a sandbox's destinations match this alert —
+        that is the claim that turns file evidence into host evidence,
+        and it must come from code the model cannot talk out of it. So
+        the loop computes `alert_overlap` here, before the result becomes
+        evidence or reaches the model, placed first so it is inside the
+        window the model reads — and the raw `iocs` sets it was computed
+        from are dropped, so the model reads the bounded view, not the
+        correlation input. Every other tool passes through untouched.
+        """
+        if (
+            result.tool_name != VTBehaviorTool.name
+            or not result.success
+            or not result.data.get("has_report")
+        ):
+            return result
+        overlap = overlap_with_alert(
+            result.data.get("iocs") or {}, alert,
+            exclude_hash=result.data.get("hash"),
+        )
+        return result.model_copy(update={"data": ground(result.data, overlap)})
 
     def _domain_result_to_evidence(
         self, result: ToolResult, domain: str
@@ -805,7 +902,9 @@ class SOCCopilot:
                     if block.type != "tool_use":
                         continue
 
-                    result = await self.tools.dispatch(block.name, block.input)
+                    result = self._ground_tool_result(
+                        await self.tools.dispatch(block.name, block.input), alert
+                    )
                     tool_calls += 1
                     if not result.model_error:
                         # A malformed call looked nothing up, so it is not
@@ -964,8 +1063,14 @@ class SOCCopilot:
     def _tool_result_to_evidence(self, result: ToolResult) -> Evidence:
         """Convert a ToolResult into an Evidence entry.
 
-        Used by the agentic loop. Unlike phase one's typed converters,
-        this is generic — the agent works with whatever tools call back.
+        Used by the agentic loop. Mostly generic — the agent works with
+        whatever tools call back — but the sandbox behaviour tool is graded
+        and captioned the SAME way phase one grades it, from the
+        `alert_overlap` that `_ground_tool_result` already computed onto the
+        payload. Without this a detonation that reached nothing and one that
+        reached this host both recorded as a flat `medium` "see raw_data",
+        so the closure gate and the analyst saw no difference between EICAR
+        and a confirmed host link.
         """
         if not result.success:
             return Evidence(
@@ -976,11 +1081,50 @@ class SOCCopilot:
                 success=False,
             )
 
+        if result.tool_name == VTBehaviorTool.name and "has_report" in result.data:
+            overlap = result.data.get("alert_overlap") or {}
+            return Evidence(
+                source_tool=result.tool_name,
+                claim=describe_behavior(
+                    result.data.get("hash", ""), result.data, overlap
+                ),
+                raw_data=result.data,
+                confidence=grade_behavior(result.data, overlap),
+            )
+
+        if result.tool_name == "scan_url_live":
+            return Evidence(
+                source_tool=result.tool_name,
+                claim=self._describe_scan(result.data),
+                raw_data=result.data,
+                confidence="high" if result.data.get("malicious") else "low",
+            )
+
         return Evidence(
             source_tool=result.tool_name,
             claim=f"Result from {result.tool_name} (see raw_data)",
             raw_data=result.data,
             confidence="medium",
+        )
+
+    @staticmethod
+    def _describe_scan(data: dict) -> str:
+        """A one-line claim for a live URL scan result — the verdict when it
+        ran, or the policy's reason when the desk chose not to."""
+        if not data.get("submitted"):
+            return (
+                f"URL not scanned ({data.get('rule', 'policy')}): "
+                f"{data.get('refused', 'the submission policy declined it')}"
+            )
+        if not data.get("completed"):
+            return f"Live scan of {data.get('url', 'the URL')} did not finish in time — no verdict."
+        verdict = "MALICIOUS" if data.get("malicious") else "no malicious verdict"
+        brands = ", ".join(data.get("brands") or ()) or "none"
+        return (
+            f"Live URLScan of {data.get('url', 'the URL')}: {verdict}"
+            f" (score {data.get('score')}); landed on {data.get('final_host')}"
+            f"{' after redirect' if data.get('redirected') else ''}; "
+            f"brands impersonated: {brands}. Page content is attacker-controlled."
         )
 
     # ------------------------------------------------------------------

@@ -1,0 +1,303 @@
+{
+  "lists": {
+    "ips": [
+      "172.66.147.243"
+    ],
+    "countries": [],
+    "asns": [
+      "13335"
+    ],
+    "domains": [
+      "example.com"
+    ],
+    "servers": [
+      "cloudflare"
+    ],
+    "urls": [
+      "https://example.com/"
+    ],
+    "linkDomains": [
+      "iana.org"
+    ],
+    "certificates": [
+      {
+        "subjectName": "example.com",
+        "issuer": "Cloudflare TLS Issuing ECC CA 3",
+        "validFrom": 1785363008,
+        "validTo": 1793139441
+      }
+    ],
+    "hashes": [
+      "ff67a9d764d6a2367a187734e697f6a53217db9a21c101d410a113ca871a299d"
+    ]
+  },
+  "meta": {
+    "processors": {
+      "umbrella": {
+        "data": [
+          {
+            "hostname": "example.com",
+            "rank": 6643
+          }
+        ]
+      },
+      "geoip": {
+        "data": [
+          {
+            "ip": "172.66.147.243",
+            "geoip": {
+              "country": "",
+              "region": "",
+              "timezone": "",
+              "city": "",
+              "ll": [
+                null,
+                null
+              ],
+              "country_name": "Ascension Island"
+            }
+          }
+        ]
+      },
+      "asn": {
+        "data": [
+          {
+            "ip": "172.66.147.243",
+            "asn": "13335",
+            "country": "US",
+            "description": "CLOUDFLARENET - Cloudflare, Inc., US",
+            "name": "Cloudflare",
+            "route": "172.66.128.0/19"
+          }
+        ]
+      },
+      "rdns": {
+        "data": []
+      },
+      "wappa": {
+        "data": []
+      }
+    }
+  },
+  "page": {
+    "asn": "AS13335",
+    "asnname": "CLOUDFLARENET - Cloudflare, Inc., US",
+    "city": "",
+    "country": "",
+    "domain": "example.com",
+    "ip": "172.66.147.243",
+    "server": "cloudflare",
+    "url": "https://example.com/",
+    "apexDomainAgeDays": 4275,
+    "language": "en",
+    "mimeType": "text/html",
+    "title": "Example Domain",
+    "tlsValidDays": 90,
+    "tlsAgeDays": 27,
+    "domainAgeDays": 4275,
+    "tlsValidFrom": "2026-07-29T22:10:08.000Z",
+    "umbrellaRank": 6643,
+    "apexDomain": "example.com",
+    "tlsIssuer": "Cloudflare TLS Issuing ECC CA 3",
+    "status": "200"
+  },
+  "scanner": {
+    "country": "ca"
+  },
+  "stats": {
+    "IPv6Percentage": 0,
+    "adBlocked": 0,
+    "domainStats": [
+      {
+        "count": 1,
+        "ips": [
+          "172.66.147.243"
+        ],
+        "domain": "example.com",
+        "size": 559,
+        "encodedSize": 473,
+        "countries": [],
+        "index": 0,
+        "initiators": [],
+        "redirects": 0
+      }
+    ],
+    "ipStats": [
+      {
+        "requests": 1,
+        "domains": [
+          "example.com"
+        ],
+        "ip": "172.66.147.243",
+        "asn": {
+          "ip": "172.66.147.243",
+          "asn": "13335",
+          "country": "US",
+          "description": "CLOUDFLARENET - Cloudflare, Inc., US",
+          "name": "Cloudflare",
+          "route": "172.66.128.0/19"
+        },
+        "dns": {},
+        "geoip": {
+          "country": "",
+          "region": "",
+          "timezone": "",
+          "city": "",
+          "ll": [
+            null,
+            null
+          ],
+          "country_name": "Ascension Island"
+        },
+        "size": 559,
+        "encodedSize": 473,
+        "countries": [],
+        "index": 0,
+        "ipv6": false,
+        "redirects": 0,
+        "count": null
+      }
+    ],
+    "malicious": 0,
+    "protocolStats": [
+      {
+        "count": 1,
+        "size": 559,
+        "encodedSize": 473,
+        "ips": [
+          "172.66.147.243"
+        ],
+        "countries": [],
+        "securityState": {},
+        "protocol": "h2"
+      }
+    ],
+    "regDomainStats": [
+      {
+        "count": 1,
+        "ips": [
+          "172.66.147.243"
+        ],
+        "regDomain": "example.com",
+        "size": 559,
+        "encodedSize": 473,
+        "countries": [],
+        "index": 0,
+        "subDomains": [
+          {
+            "domain": "",
+            "country": ""
+          }
+        ],
+        "redirects": 0
+      }
+    ],
+    "resourceStats": [
+      {
+        "count": 1,
+        "size": 559,
+        "encodedSize": 473,
+        "latency": 0,
+        "countries": [],
+        "ips": [
+          "172.66.147.243"
+        ],
+        "type": "Document",
+        "compression": "1.2",
+        "percentage": 100
+      }
+    ],
+    "securePercentage": 100,
+    "secureRequests": 1,
+    "serverStats": [
+      {
+        "count": 1,
+        "size": 559,
+        "encodedSize": 473,
+        "ips": [
+          "172.66.147.243"
+        ],
+        "countries": [],
+        "server": "cloudflare"
+      }
+    ],
+    "tlsStats": [
+      {
+        "count": 1,
+        "size": 559,
+        "encodedSize": 473,
+        "ips": [
+          "172.66.147.243"
+        ],
+        "countries": [],
+        "protocols": {
+          "TLS 1.3 /  / AES_128_GCM": 1
+        },
+        "securityState": "secure"
+      }
+    ],
+    "totalLinks": 1,
+    "uniqCountries": 1
+  },
+  "submitter": {
+    "country": "FR"
+  },
+  "task": {
+    "method": "api",
+    "source": "f8b02b16",
+    "tags": [],
+    "time": "2026-08-26T14:35:02.524Z",
+    "url": "https://example.com/",
+    "uuid": "01a03e7e-9113-72ed-9be6-8407bb5df1da",
+    "visibility": "unlisted",
+    "reportURL": "https://urlscan.io/result/01a03e7e-9113-72ed-9be6-8407bb5df1da/",
+    "screenshotURL": "https://urlscan.io/screenshots/01a03e7e-9113-72ed-9be6-8407bb5df1da.png",
+    "domURL": "https://urlscan.io/dom/01a03e7e-9113-72ed-9be6-8407bb5df1da/",
+    "domain": "example.com",
+    "apexDomain": "example.com"
+  },
+  "verdicts": {
+    "overall": {
+      "score": 0,
+      "categories": [],
+      "brands": [],
+      "tags": [],
+      "malicious": false,
+      "hasVerdicts": true
+    },
+    "urlscan": {
+      "score": 0,
+      "categories": [],
+      "brands": [],
+      "tags": [],
+      "malicious": false,
+      "hasVerdicts": false
+    },
+    "engines": {
+      "score": -99,
+      "malicious": false,
+      "categories": [],
+      "enginesTotal": 0,
+      "maliciousTotal": 0,
+      "benignTotal": 0,
+      "maliciousVerdicts": [],
+      "benignVerdicts": [],
+      "hasVerdicts": true,
+      "tags": [
+        "urlscan-ml",
+        "urlscan-ml-60c5e22"
+      ]
+    },
+    "community": {
+      "score": 0,
+      "categories": [],
+      "brands": [],
+      "votesTotal": 0,
+      "votesMalicious": 0,
+      "votesBenign": 0,
+      "malicious": false,
+      "hasVerdicts": false
+    }
+  },
+  "_note": "Recorded 2026-08-26 from a live unlisted scan of https://example.com/ through URLScanSubmitTool; the 'data' key (per-request dumps) was removed. Everything else is verbatim so summarize_scan is tested on the wire shape."
+}

@@ -35,7 +35,21 @@ loud CassetteMiss (the backstop), but the harvest keeps that rare.
 The written file is committed and reviewed on change, like every other
 recorded shape in this repo. Review the SUMMARY fields (scores, found
 flags) — the verbose detail arrays are expected to churn between records.
+
+Two INCREMENTAL modes exist because a full refresh is a decision, not a
+side effect: re-recording every indicator moves the frozen ground truth
+of every calibrated fixture at once (the Tor exit went 100 -> 81 -> 88
+across refreshes). `--only virustotal_behaviour` records one namespace
+and merges it in, leaving every other namespace byte-identical;
+`--missing` records only indicators that have no recording yet, so a
+new fixture — or a new endpoint — can land without touching a single
+existing number. Both merge into the committed file; a plain run still
+replaces it wholesale.
+
+    python -m tests.record_cassette --only virustotal_behaviour
+    python -m tests.record_cassette --missing
 """
+import argparse
 import asyncio
 import glob
 import json
@@ -49,8 +63,17 @@ from soc_copilot.config import settings
 from soc_copilot.tools.abuseipdb import AbuseIPDBTool
 from soc_copilot.tools.urlscan import URLScanTool
 from soc_copilot.tools.virustotal import VirusTotalTool
+from soc_copilot.tools.vt_behavior import VTBehaviorTool
 
-from .cassette import CASSETTE_PATH, _indicator_of, normalize_domain
+from .cassette import CASSETTE_PATH, NAMESPACES, _indicator_of, normalize_domain
+
+# The key each namespace needs, for the fail-loud check below.
+_KEY_FOR = {
+    "abuseipdb": ("ABUSEIPDB_API_KEY", "ABUSEIPDB_KEY"),
+    "virustotal": ("VIRUSTOTAL_API_KEY", "VIRUSTOTAL_KEY"),
+    "virustotal_behaviour": ("VIRUSTOTAL_API_KEY", "VIRUSTOTAL_KEY"),
+    "urlscan": ("URLSCAN_API_KEY", "URLSCAN_KEY"),
+}
 
 # Every fixture corpus whose indicators reach the live reputation tools.
 _CORPORA = (
@@ -85,7 +108,8 @@ def _gather_indicators() -> dict[str, list[str]]:
                 v for v in (indicators.get("ips") or []) if isinstance(v, str)
             )
             found["hashes"].update(
-                v for v in (indicators.get("hashes") or []) if isinstance(v, str)
+                v.lower() for v in (indicators.get("hashes") or [])
+                if isinstance(v, str)
             )
             found["domains"].update(
                 normalize_domain(v)
@@ -102,6 +126,14 @@ def _gather_indicators() -> dict[str, list[str]]:
     from .fake_siem import compromised_index, contained_index
     for world in (compromised_index(), contained_index()):
         _harvest(json.dumps(world.events), found)
+    # NOT harvested here: the hosts and addresses a behaviour digest shows
+    # the agentic model (contacted_hosts / contacted_ips). For a known file
+    # those are overwhelmingly the sandbox OS's own chatter, and the whole
+    # digest tells the model to ignore them — pre-recording every CDN edge
+    # would bloat the cassette with exactly that noise. If a model does look
+    # one up, it is a loud CassetteMiss naming the indicator, and
+    # `--missing` records just that one, leaving every other number
+    # byte-identical. That on-demand path is the deliberate design.
     return {kind: sorted(values) for kind, values in found.items()}
 
 
@@ -129,6 +161,11 @@ def _is_authoritative(namespace: str, status: int, body: dict) -> bool:
         return status == 404 or (
             status == 200 and isinstance(body.get("data", {}).get("attributes"), dict)
         )
+    if namespace == "virustotal_behaviour":
+        # 404 is authoritative (unknown hash, or no sandbox ever ran it);
+        # a 200 must carry the summary object — an empty one is a real
+        # "no observations", but a missing one is a broken response.
+        return status == 404 or (status == 200 and isinstance(body.get("data"), dict))
     if namespace == "urlscan":
         return status == 200 and "total" in body and "results" in body
     return False
@@ -171,16 +208,30 @@ def _canonical(recordings: dict[str, dict[str, dict]]) -> dict:
     }
 
 
-async def _record() -> int:
-    missing = [
-        name
-        for name, value in (
-            ("ABUSEIPDB_API_KEY", settings.ABUSEIPDB_KEY),
-            ("VIRUSTOTAL_API_KEY", settings.VIRUSTOTAL_KEY),
-            ("URLSCAN_API_KEY", settings.URLSCAN_KEY),
-        )
-        if not value
-    ]
+def _load_existing(path: Path = CASSETTE_PATH) -> dict[str, dict[str, dict]]:
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def _merge(
+    existing: dict[str, dict[str, dict]], recorded: dict[str, dict[str, dict]]
+) -> dict:
+    """The committed cassette with `recorded` laid over it: an indicator
+    that was re-recorded takes the new body, everything else keeps its
+    old one byte-for-byte (the file is canonical, so an untouched
+    namespace re-serializes identically — test_cassette pins that)."""
+    merged = {ns: dict(entries) for ns, entries in existing.items()}
+    for ns, entries in recorded.items():
+        merged.setdefault(ns, {}).update(entries)
+    return _canonical(merged)
+
+
+async def _record(only: set[str] | None = None, missing_only: bool = False) -> int:
+    namespaces = [ns for ns in NAMESPACES if only is None or ns in only]
+    missing = sorted({
+        env for ns in namespaces
+        for env, attr in (_KEY_FOR[ns],)
+        if not getattr(settings, attr)
+    })
     if missing:
         # Fail loud rather than write a cassette full of 401s that would
         # then replay as ground truth (review risk).
@@ -188,13 +239,25 @@ async def _record() -> int:
         return 1
 
     indicators = _gather_indicators()
+    existing = _load_existing()
     transport = _RecordingTransport()
-    client = httpx.AsyncClient(transport=transport, timeout=20.0)
+    client = httpx.AsyncClient(transport=transport, timeout=30.0)
     ip_tool = AbuseIPDBTool(client=client)
     hash_tool = VirusTotalTool(client=client)
+    behavior_tool = VTBehaviorTool(client=client)
     domain_tool = URLScanTool(client=client)
 
     failures: list[str] = []
+    skipped = 0
+
+    def wanted(namespace: str, key: str) -> bool:
+        nonlocal skipped
+        if namespace not in namespaces:
+            return False
+        if missing_only and key in existing.get(namespace, {}):
+            skipped += 1
+            return False
+        return True
 
     async def run(namespace: str, key: str, label: str, make_coro) -> None:
         # Retry on transient failure: the reputation services return the
@@ -220,21 +283,32 @@ async def _record() -> int:
             print(f"  {label:52} FAILED: {reason[:60]}")
         await asyncio.sleep(0.3)  # be polite to rate limits
 
+    mode = "all namespaces" if only is None else ", ".join(namespaces)
     print(f"Recording {len(indicators['ips'])} IPs, "
           f"{len(indicators['hashes'])} hashes, "
-          f"{len(indicators['domains'])} domains...")
+          f"{len(indicators['domains'])} domains "
+          f"({mode}{', missing only' if missing_only else ''})...")
     for ip in indicators["ips"]:
-        await run("abuseipdb", ip, f"abuseipdb {ip}", lambda ip=ip: ip_tool.execute(ip=ip))
+        if wanted("abuseipdb", ip):
+            await run("abuseipdb", ip, f"abuseipdb {ip}", lambda ip=ip: ip_tool.execute(ip=ip))
     for file_hash in indicators["hashes"]:
-        await run(
-            "virustotal", file_hash, f"virustotal {file_hash[:16]}…",
-            lambda h=file_hash: hash_tool.execute(file_hash=h),
-        )
+        if wanted("virustotal", file_hash):
+            await run(
+                "virustotal", file_hash, f"virustotal {file_hash[:16]}…",
+                lambda h=file_hash: hash_tool.execute(file_hash=h),
+            )
+        if wanted("virustotal_behaviour", file_hash):
+            await run(
+                "virustotal_behaviour", file_hash,
+                f"virustotal_behaviour {file_hash[:16]}…",
+                lambda h=file_hash: behavior_tool.execute(file_hash=h),
+            )
     for domain in indicators["domains"]:
-        await run(
-            "urlscan", domain, f"urlscan {domain}",
-            lambda d=domain: domain_tool.execute(domain=d),
-        )
+        if wanted("urlscan", domain):
+            await run(
+                "urlscan", domain, f"urlscan {domain}",
+                lambda d=domain: domain_tool.execute(domain=d),
+            )
 
     await client.aclose()
     await transport.aclose()
@@ -244,12 +318,46 @@ async def _record() -> int:
               f"cassette:\n  " + "\n  ".join(failures), file=sys.stderr)
         return 1
 
+    incremental = only is not None or missing_only
+    written = (
+        _merge(existing, transport.recordings) if incremental
+        else _canonical(transport.recordings)
+    )
     CASSETTE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CASSETTE_PATH.write_text(json.dumps(_canonical(transport.recordings), indent=2) + "\n")
+    CASSETTE_PATH.write_text(json.dumps(written, indent=2) + "\n")
     total = sum(len(v) for v in transport.recordings.values())
-    print(f"\nWrote {total} recordings to {CASSETTE_PATH}")
+    verb = "Merged" if incremental else "Wrote"
+    print(f"\n{verb} {total} recordings into {CASSETTE_PATH}"
+          + (f" ({skipped} already recorded, left untouched)" if missing_only else ""))
     return 0
 
 
+def _main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Refresh the recorded reputation cassette from the live services."
+    )
+    parser.add_argument(
+        "--only", metavar="NS[,NS]",
+        help=f"record only these namespaces ({', '.join(NAMESPACES)}) and merge "
+             f"them in; every other namespace stays byte-identical",
+    )
+    parser.add_argument(
+        "--missing", action="store_true",
+        help="record only indicators with no recording yet, and merge them in",
+    )
+    args = parser.parse_args(argv)
+    only = None
+    if args.only is not None:
+        # `--only ""` is an empty selection, NOT the absence of --only: it
+        # must not fall through to a wholesale refresh of every namespace.
+        only = {ns.strip() for ns in args.only.split(",") if ns.strip()}
+        if not only:
+            parser.error("--only needs at least one namespace")
+        unknown = sorted(only - set(NAMESPACES))
+        if unknown:
+            parser.error(f"unknown namespace(s): {', '.join(unknown)}")
+    return asyncio.run(_record(only=only, missing_only=args.missing))
+
+
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(_record()))
+    raise SystemExit(_main())

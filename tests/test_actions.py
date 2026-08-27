@@ -98,6 +98,32 @@ def test_a_medium_confidence_true_positive_still_proposes():
 # reputation-grounded blocking, and the two refusals that matter more
 # --------------------------------------------------------------------
 
+def test_a_sandbox_digest_never_aims_a_block_however_its_payload_is_shaped():
+    """A detonation digest carries the alert's own hash plus every host
+    the sandbox reached — the sandbox's operating system included. Even
+    a payload shaped to satisfy the hash branch (found, 70/70 engines)
+    must not become a block when it comes from the behaviour tool: the
+    tool name, not the payload shape, decides what is a reputation."""
+    hash_ = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
+    digest = _ev(
+        tool="check_file_behavior", hash=hash_, found=True,
+        malicious_count=70, total_engines=70,
+        iocs={"ips": ["203.0.113.9"], "hosts": ["c2.evil.example"], "hashes": []},
+        alert_overlap={"ips": ["203.0.113.9"], "hosts": [], "hashes": [], "any": True},
+    )
+    live_scan = _ev(
+        tool="scan_url_live", domain="evil.example", found=True,
+        malicious_scan_count=20, scans_returned=20, total_scans=20,
+    )
+    alert = _alert(ips=["203.0.113.9"], hashes=[hash_], domains=["evil.example"])
+    assert propose_actions(alert, _inv(evidence=[digest, live_scan])) == []
+    # the same payloads from the reputation tools DO propose — the guard
+    # is on the tool, not on the shape
+    assert _kinds(propose_actions(alert, _inv(evidence=[
+        _ev(tool="check_file_hash", hash=hash_, found=True,
+            malicious_count=70, total_engines=70),
+    ]))) == [("block_hash", hash_, "proposed")]
+
 def test_a_scored_external_address_is_proposed_with_its_number():
     [action] = propose_actions(_alert(), _inv(evidence=[_rep()]))
     assert (action.action, action.target, action.status) == (

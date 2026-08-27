@@ -32,6 +32,11 @@ FakeEventsIndex:
    new fixture indicator with no recording is a red test, not a silent
    skip.
 
+A fourth namespace, `virustotal_behaviour`, holds the sandbox behaviour
+summaries the `check_file_behavior` tool reads from the same host under
+a different path; the transport routes by host AND path, and an endpoint
+it does not model — a live URLScan submission above all — is a miss.
+
 What it is NOT: a reputation service. It models exact-indicator lookup
 against a frozen snapshot — nothing about how AbuseIPDB scores or how
 VirusTotal aggregates. Fidelity to the real services comes from the
@@ -45,6 +50,7 @@ import httpx
 from soc_copilot.tools.abuseipdb import AbuseIPDBTool
 from soc_copilot.tools.urlscan import URLScanTool
 from soc_copilot.tools.virustotal import VirusTotalTool
+from soc_copilot.tools.vt_behavior import VTBehaviorTool
 
 CASSETTE_PATH = (
     Path(__file__).resolve().parents[1]
@@ -54,11 +60,18 @@ CASSETTE_PATH = (
 # Host -> the namespace its recordings live under. The set of hosts is
 # also the allowlist: a request to any other host is a tool this cassette
 # does not model, and must fail loudly rather than be replayed as nothing.
+# VirusTotal serves two modeled endpoints from one host — the file
+# report and its sandbox behaviour summary — under two namespaces, so
+# the same hash keys a different recording for each; an endpoint this
+# does not know is a miss, not a lookup under the wrong key.
 _HOST_NAMESPACE = {
     "api.abuseipdb.com": "abuseipdb",
     "www.virustotal.com": "virustotal",
     "urlscan.io": "urlscan",
 }
+NAMESPACES = ("abuseipdb", "virustotal", "virustotal_behaviour", "urlscan")
+_VT_FILES = ("api", "v3", "files")
+_URLSCAN_SEARCH = "/api/v1/search/"
 
 
 class CassetteMiss(BaseException):
@@ -90,8 +103,22 @@ def _indicator_of(request: httpx.Request) -> tuple[str, str]:
     if namespace == "abuseipdb":
         return namespace, request.url.params.get("ipAddress", "")
     if namespace == "virustotal":
-        return namespace, request.url.path.rsplit("/", 1)[-1]
-    # urlscan: q="domain:<domain>"
+        parts = tuple(request.url.path.strip("/").split("/"))
+        # VirusTotal is case-insensitive on the hash; the key is lowercased
+        # so an uppercase-declared fixture and a lowercase-harvested one
+        # resolve to the SAME recording.
+        if len(parts) == 4 and parts[:3] == _VT_FILES:
+            return namespace, parts[3].lower()
+        if len(parts) == 5 and parts[:3] == _VT_FILES and parts[4] == "behaviour_summary":
+            return "virustotal_behaviour", parts[3].lower()
+        raise CassetteMiss(f"unmodeled virustotal endpoint: {request.url.path}")
+    # urlscan: only the search API is modeled. A live submission
+    # (POST /api/v1/scan/) is an action on the internet and has no place
+    # in a replay — it must fail loudly, not replay as an empty search.
+    if request.url.path != _URLSCAN_SEARCH or request.method != "GET":
+        raise CassetteMiss(
+            f"unmodeled urlscan endpoint: {request.method} {request.url.path}"
+        )
     q = request.url.params.get("q", "")
     return namespace, q[len("domain:"):] if q.startswith("domain:") else q
 
@@ -117,21 +144,32 @@ class ReputationCassette:
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=self.transport())
 
-    def tools(self) -> tuple[AbuseIPDBTool, VirusTotalTool, URLScanTool]:
-        """The three reputation tools bound to this cassette's client, ready
+    def tools(self) -> tuple[AbuseIPDBTool, VirusTotalTool, URLScanTool, VTBehaviorTool]:
+        """The reputation tools — and the sandbox behaviour tool that
+        shares VirusTotal's host — bound to this cassette's client, ready
         for `registry.replacing(*cassette.tools())`. One client serves all
-        three hosts; the transport routes by host."""
+        hosts; the transport routes by host and path."""
         client = self.client()
         return (
             AbuseIPDBTool(client=client),
             VirusTotalTool(client=client),
             URLScanTool(client=client),
+            VTBehaviorTool(client=client),
         )
 
     # --- the transport handler ----------------------------------------------
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
-        namespace, key = _indicator_of(request)
+        try:
+            namespace, key = _indicator_of(request)
+        except CassetteMiss as miss:
+            # An unmodeled host/endpoint (a live URLScan submission, say) is
+            # still a miss the teardown backstop must see, not only a raise
+            # at the call site — record it before re-raising.
+            hit = (request.url.host, request.method + " " + request.url.path)
+            self.requests.append(hit)
+            self.misses.append(hit)
+            raise miss
         self.requests.append((namespace, key))
         recorded = self._recordings.get(namespace, {}).get(key)
         if recorded is None:

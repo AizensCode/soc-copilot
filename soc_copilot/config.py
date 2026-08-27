@@ -33,6 +33,15 @@ class Settings:
     ABUSEIPDB_KEY: str | None = None
     VIRUSTOTAL_KEY: str | None = None
     URLSCAN_KEY: str | None = None
+    # Live URL submission (the scan_url_live tool). OFF by default because
+    # a submission is an action on the internet: URLScan fetches the URL,
+    # the result is published under URLSCAN_VISIBILITY, and the fetch
+    # confirms to whoever built the link that it was opened. Opting in
+    # accepts that; the submission policy in soc_copilot/sandbox.py still
+    # refuses internal hosts, inventoried infrastructure and any URL that
+    # carries a recipient's address.
+    URLSCAN_SUBMIT: bool = False
+    URLSCAN_VISIBILITY: str = "unlisted"
     MODEL: str = "claude-sonnet-5"
     # The cheap first-pass model for tiered routing (--tiered). A high-
     # confidence, unambiguous false positive is finalized here; anything
@@ -140,6 +149,25 @@ class Settings:
                     raise RuntimeError(
                         f"{name} must be an integer, got {raw!r}"
                     )
+        if (raw := os.environ.get("URLSCAN_SUBMIT")) is not None:
+            flag = raw.strip().lower()
+            if flag in ("1", "true", "yes", "on"):
+                overrides["URLSCAN_SUBMIT"] = True
+            elif flag in ("0", "false", "no", "off", ""):
+                overrides["URLSCAN_SUBMIT"] = False
+            else:
+                # A typo here is the difference between a tool that acts on
+                # the internet being present or absent; fail loudly.
+                raise RuntimeError(
+                    f"URLSCAN_SUBMIT must be true or false, got {raw!r}"
+                )
+        if (raw := os.environ.get("URLSCAN_VISIBILITY")) is not None:
+            if raw not in ("public", "unlisted", "private"):
+                raise RuntimeError(
+                    f"URLSCAN_VISIBILITY must be public, unlisted or private, "
+                    f"got {raw!r}"
+                )
+            overrides["URLSCAN_VISIBILITY"] = raw
         backend = overrides.get("HISTORY_BACKEND", cls.HISTORY_BACKEND)
         if backend not in ("jsonl", "elastic"):
             # A typo here would silently give a desk that believes it

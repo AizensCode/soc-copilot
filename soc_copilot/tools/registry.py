@@ -15,7 +15,9 @@ from .base import Tool, ToolResult
 from .logsearch import SearchLogsTool
 from .threat_actor import ThreatActorTool
 from .urlscan import URLScanTool
+from .urlscan_submit import URLScanSubmitTool
 from .virustotal import VirusTotalTool
+from .vt_behavior import VTBehaviorTool
 
 
 class ToolRegistry:
@@ -106,6 +108,7 @@ DEFAULT_REGISTRY = ToolRegistry(
     [
         AbuseIPDBTool(),
         VirusTotalTool(),
+        VTBehaviorTool(),
         URLScanTool(),
         ThreatActorTool(),
         SearchLogsTool(),
@@ -114,7 +117,20 @@ DEFAULT_REGISTRY = ToolRegistry(
 
 
 def default_registry() -> ToolRegistry:
-    """The production tool set, used when no registry is injected."""
+    """The production tool set, used when no registry is injected.
+
+    Live URL submission joins it only when the operator opted in
+    (URLSCAN_SUBMIT=true): a tool that acts on the internet is not
+    something the model should be able to reach by default, and leaving
+    it out of the schema list — rather than registering a tool that
+    always refuses — means the model never spends a turn on it. Read at
+    call time so a test (or a process that reloads config) sees the
+    current setting, not the one at import.
+    """
+    from .. import config
+
+    if config.settings.URLSCAN_SUBMIT:
+        return ToolRegistry(DEFAULT_REGISTRY.all() + [URLScanSubmitTool()])
     return DEFAULT_REGISTRY
 
 
