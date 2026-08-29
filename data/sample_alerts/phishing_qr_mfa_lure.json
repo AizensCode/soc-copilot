@@ -37,7 +37,7 @@
       "From": "\"Microsoft Authenticator\" <no-reply@ms-authenticator-support.com>",
       "Return-Path": "<bounce@ms-authenticator-support.com>",
       "Subject": "Your multi-factor authentication expires in 24 hours - scan to re-enroll",
-      "Authentication-Results": "corp-mx.example; spf=pass (sender IP is 91.219.238.44) smtp.mailfrom=ms-authenticator-support.com; corp-mx.example; dkim=pass (signature was verified) header.d=ms-authenticator-support.com; corp-mx.example; dmarc=pass action=none header.from=ms-authenticator-support.com; compauth=fail reason=001",
+      "Authentication-Results": "corp-mx.example; spf=pass (sender IP is 91.219.238.44) smtp.mailfrom=ms-authenticator-support.com; corp-mx.example; dkim=pass (signature was verified) header.d=ms-authenticator-support.com; corp-mx.example; dmarc=pass action=none header.from=ms-authenticator-support.com; compauth=pass reason=100",
       "Received": [
         "from corp-mx.example (10.40.2.9) by mbx-02.corp.example with Microsoft SMTP Server id 15.20.7601.22; Wed, 12 Aug 2026 07:14:20 +0000",
         "from mail-out-3.bulkhost-cheap.example (mail-out-3.bulkhost-cheap.example [91.219.238.44]) by corp-mx.example with ESMTPS id 5Xz2Nq8w1t; Wed, 12 Aug 2026 07:14:12 +0000"

@@ -616,6 +616,74 @@ EXPECTATIONS: dict[str, AlertExpectation] = {
             ["block", "quarantin", "contain"],
         ],
     },
+    # Delivered QR-code lure ("quishing"): SPF/DKIM/DMARC all pass and
+    # align because the attacker owns the sending domain; the phish lives
+    # in the QR image's decoded URL (brand-as-subdomain on .top, recipient
+    # token in the fragment). Calibrated with tests.calibrate (n=6/mode):
+    # 12/12 true_positive / HIGH / escalate; T1566 mapped 12/12; >=1
+    # associated group and >=3 evidence 12/12; both pivots 12/12.
+    # Re-calibrated 12/12 across every pin after review corrected the
+    # header's compauth stamp (fail->pass: authentication was never meant
+    # to be a discriminator here, and the platform's own failure verdict
+    # leaking into only the malicious twin was an unintended tell).
+    "phishing_qr_mfa_lure.json": {
+        "expected_verdict": "true_positive",
+        "min_confidence": "high",   # calibration: 12/12 high
+        "must_escalate": True,
+        # The family is the assertion. Whether a QR-borne link delivered
+        # inside a PNG attachment is .001 (attachment) or .002 (link) is a
+        # genuine analyst judgment call - pin the parent only.
+        "required_techniques": ["T1566"],
+        # No forbidden T1204. The prediction was that mapping User
+        # Execution from an ANTICIPATED phone scan (delivered_to_inbox, no
+        # click observed) should be forbidden. Calibration split by mode:
+        # agentic keeps to delivery-stage 6/6, but phase-one maps the
+        # anticipated T1204 chain 4/6 (pre-fix record) - a common SOC
+    # write-up convention,
+        # not a hallucinated T-code. The gate is mode-blind, so pinning an
+        # agentic-only virtue would flake; the observed-vs-anticipated
+        # discipline lives in the calibration record instead.
+        "min_evidence_count": 3,
+        "min_associated_groups": 1,
+        "pivots_must_include": [
+            # Did anyone actually scan it? Sign-in/credential activity for
+            # the targeted recipient is the pivot that decides impact.
+            ["sign-in", "signin", "sign in", "login", "credential", "auth"],
+            # Contain the message/sender: purge or block.
+            ["quarantin", "block", "purge", "remove", "delete"],
+        ],
+    },
+    # The benign twin: an internal, aligned, ticket-referenced MFA
+    # enrollment mail whose QR resolves to the corp SSO host. Calibrated
+    # with tests.calibrate (n=6/mode). Agentic is the discriminating mode:
+    # 6/6 false_positive / medium / no-escalate, T1566 never mapped.
+    # Phase one hedges without tools: 3/6 inconclusive; escalation and
+    # a T1566 mapping are each also missed in 3/6 runs. The record
+    # stores per-property marginals, not per-run joins, so whether those
+    # are the same three runs is unrecorded - a hedge-and-escalate
+    # reading is plausible, not measured. The pins below keep only what
+    # holds in both modes.
+    "benign_qr_mfa_enrollment.json": {
+        # inconclusive is also defensible if the model wants tool
+        # confirmation before clearing (phase-one: 3/6 false_positive,
+        # 3/6 inconclusive; agentic: 6/6 false_positive).
+        "allowed_verdicts": ["false_positive", "inconclusive"],
+        "min_confidence": "medium",   # calibration: 12/12 medium
+        # No must_escalate pin: phase-one recommends escalation in 3/6
+        # runs; agentic never does (6/6).
+        # No forbidden T1566: phase-one maps it in 3/6 runs; agentic
+        # keeps it clean 6/6. Same mode-split rule as the lure's
+        # dropped T1204.
+        # No min_evidence_count: 4/6 in agentic at >=3 - a benign FP
+        # sometimes carries its reasoning in the hypothesis rather than
+        # as structured evidence items (same reasoning as the OAuth FP
+        # above); the pivot pin below is the honest grounding (12/12).
+        "pivots_must_include": [
+            # Verify rather than act: the ticket, the service desk, or the
+            # sending inventory.
+            ["sd-40712", "ticket", "service desk", "servicedesk", "helpdesk"],
+        ],
+    },
     # The benign twin trips exactly the surface a naive email detector
     # fires on: envelope domain != From domain (SPF NOT aligned), links to
     # an unrelated domain, a shortener, and a /login landing path. All of

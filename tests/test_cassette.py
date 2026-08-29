@@ -353,3 +353,46 @@ def test_only_empty_string_is_rejected_not_treated_as_full_refresh():
     error rather than silently rewrite every namespace wholesale."""
     with pytest.raises(SystemExit):
         _main(["--only", ""])
+
+
+def test_header_hosts_are_harvested_and_header_junk_is_not():
+    """Pins _harvest_header_hosts: bare Received-chain hosts and their
+    registrable parents are gathered for recording, while header KEYS
+    (smtp.mailfrom=) and address LOCAL PARTS (d.okafor@) never are.
+    Reverting the harvester turns this red before a live CassetteMiss
+    can (the QR pair's first calibration died on exactly that)."""
+    from .record_cassette import _harvest_header_hosts
+
+    alert = {
+        "raw_log": {
+            "headers": {
+                "Received": (
+                    "from mail-out-3.bulkhost-cheap.example "
+                    "(mail-out-3.bulkhost-cheap.example [45.83.220.7]) "
+                    "by corp-mx.example with ESMTPS id x9"
+                ),
+                "Authentication-Results": (
+                    "corp-mx.example; spf=pass "
+                    "smtp.mailfrom=ms-authenticator-support.com; "
+                    "compauth=pass reason=100"
+                ),
+                "To": "d.okafor@corp.example",
+            },
+            "body": "hosts in the body like body-only.example.net are out of scope",
+        }
+    }
+    found = {"ips": set(), "hashes": set(), "domains": set()}
+    _harvest_header_hosts(alert, found)
+
+    assert "mail-out-3.bulkhost-cheap.example" in found["domains"]
+    assert "corp-mx.example" in found["domains"]
+    # org_domain widening: the registrable parent rides along
+    assert "bulkhost-cheap.example" in found["domains"]
+    # the value side of a key=value pair is a host; the key side is not
+    assert "ms-authenticator-support.com" in found["domains"]
+    assert "smtp.mailfrom" not in found["domains"]
+    # an address's local part is not a host; its domain is
+    assert "d.okafor" not in found["domains"]
+    assert "corp.example" in found["domains"]
+    # body text never contributes
+    assert "body-only.example.net" not in found["domains"]

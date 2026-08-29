@@ -418,6 +418,11 @@ def test_only_the_new_phishing_family_is_analyzed_across_the_corpus():
     assert analyzed == {
         "phishing_credential_harvest.json",
         "benign_payroll_bulk_mail.json",
+        # The QR pair landed from pending/ once the cassette recorder could
+        # add their indicators without moving anyone's ground truth. Both
+        # carry full headers by design — the analysis IS the discriminator.
+        "phishing_qr_mfa_lure.json",
+        "benign_qr_mfa_enrollment.json",
     }
 
 

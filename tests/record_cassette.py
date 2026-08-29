@@ -85,6 +85,19 @@ _CORPORA = (
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _HASH_RE = re.compile(r"\b[a-fA-F0-9]{64}\b|\b[a-fA-F0-9]{40}\b|\b[a-fA-F0-9]{32}\b")
 _URL_HOST_RE = re.compile(r"https?://([^/\s\"'<>)\]]+)", re.IGNORECASE)
+# Bare hostnames inside mail HEADERS — the Received: relay chain above all
+# ("from mail-out-3.bulkhost-cheap.example ..."), which the agentic model
+# reads and looks up like any other indicator; the QR pair's first
+# calibration run died live on exactly such a lookup. Scoped to header
+# values only (a whole-body sweep drags in usernames, OAuth scopes and
+# Authentication-Results field names), and guarded on both sides: a token
+# followed by `=` is a key (smtp.mailfrom=), one followed by `@` is the
+# local part of an address.
+_BARE_HOST_RE = re.compile(
+    r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,16}\b(?![\w.-]*[@=])",
+    re.IGNORECASE,
+)
+_HEADER_CONTAINERS = ("headers", "email_headers", "email")
 
 
 def _gather_indicators() -> dict[str, list[str]]:
@@ -117,6 +130,7 @@ def _gather_indicators() -> dict[str, list[str]]:
                 if isinstance(v, str)
             )
             _harvest(json.dumps(alert), found)
+            _harvest_header_hosts(alert, found)
     # The differential SIEM eval (tests/test_logsearch_eval.py) seeds worlds
     # whose events carry an indicator no alert file declares — the payload
     # host the compromised world's `wget` reaches — which the agentic model
@@ -143,6 +157,39 @@ def _harvest(text: str, found: dict[str, set[str]]) -> None:
     found["ips"].update(_IPV4_RE.findall(text))
     found["hashes"].update(h.lower() for h in _HASH_RE.findall(text))
     found["domains"].update(normalize_domain(h) for h in _URL_HOST_RE.findall(text))
+
+
+def _header_strings(value: object):
+    """Every string inside a header container, whatever its nesting."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _header_strings(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _header_strings(item)
+
+
+def _harvest_header_hosts(alert: dict, found: dict[str, set[str]]) -> None:
+    """Bare hostnames from the alert's mail headers (see _BARE_HOST_RE),
+    plus the registrable parent of every domain gathered so far — the
+    model routinely looks up `mfa-reverify.top` after reading
+    `login.microsoftonline.com.mfa-reverify.top`."""
+    from soc_copilot.phishing import org_domain
+
+    raw_log = alert.get("raw_log")
+    if isinstance(raw_log, dict):
+        for container in _HEADER_CONTAINERS:
+            for text in _header_strings(raw_log.get(container)):
+                for host in _BARE_HOST_RE.findall(text):
+                    host = host.lower()
+                    if not _IPV4_RE.fullmatch(host):
+                        found["domains"].add(host)
+    for domain in list(found["domains"]):
+        parent = org_domain(domain)
+        if parent and "." in parent:
+            found["domains"].add(parent)
 
 
 def _is_authoritative(namespace: str, status: int, body: dict) -> bool:
