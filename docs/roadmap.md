@@ -109,7 +109,7 @@ The "handled, not just created" floor, an adversarial-review fix, avoids mislabe
 
 ### Robustness
 
-Mostly shipped. The full account is in [Robustness of the watch loop](design/operations.md#robustness-of-the-watch-loop). The pieces:
+Shipped. The full account is in [Robustness of the watch loop](design/operations.md#robustness-of-the-watch-loop). The pieces:
 
 - Testable seam. `_work_alert` and `_watch_once` are extracted and `tests/test_watch.py` pins the ordering contract, so the closure-ordering fix no longer rests on review-verified reading. The fakes were hardened too, after one of them hid the acknowledgement-is-the-dedupe semantic and misled a reviewer.
 - One outbound-HTTP policy. It shipped as `soc_copilot/httpio.py`: one retry, connect failures always, everything else only where the call site declared the request `replayable`. The review it triggered found that the documented never-fatal promise of `--case` was false against a real outage. A raw transport error escaped the caller's `except RuntimeError` after the alert was acknowledged, losing the case and its page. The TheHive channel now translates transport failures the way the webhook channel already did.

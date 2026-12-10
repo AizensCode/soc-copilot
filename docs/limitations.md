@@ -52,7 +52,7 @@ The behaviour evidence is real but second-hand. It describes what a file did in 
 
 ## Elastic is verified on a dev stack only
 
-The ECS normalization and the HTTP layer are unit-tested against recorded-style documents. The full loop (pull, watch, auto-close, ruling annotation and the dashboard) has run for days against a local single-node 8.x stack. A production deployment may still need adjustment for custom pipelines, different ECS versions, or the Kibana signals-status API in place of direct index writes. The regression corpus (`--export-case`) grows the labeled set from real analyst rulings, which is how the small-alert-set limitation erodes over time.
+The ECS normalization and the HTTP layer are unit-tested against recorded-style documents. The full loop (pull, watch, auto-close, ruling annotation and the dashboard) has run for days against a local single-node 9.3.0 stack. A production deployment may still need adjustment for custom pipelines, different ECS versions, or the Kibana signals-status API in place of direct index writes. The regression corpus (`--export-case`) grows the labeled set from real analyst rulings, which is how the small-alert-set limitation erodes over time.
 
 ## LLM costs
 
