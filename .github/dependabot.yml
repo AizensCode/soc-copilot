@@ -1,0 +1,8 @@
+# Weekly pull requests that bump the actions used in .github/workflows.
+# ci.yml pins setup-uv to an exact release, so this is what keeps it current.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
