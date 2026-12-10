@@ -36,13 +36,14 @@ def _write(path, records) -> None:
     path.write_text("".join(json.dumps(r) + "\n" for r in records))
 
 
-def _aged(days: int) -> str:
-    return (_NOW - timedelta(days=days)).isoformat()
+def _aged(days: int, now: datetime = _NOW) -> str:
+    return (now - timedelta(days=days)).isoformat()
 
 
-def _investigations(store, ages) -> None:
+def _investigations(store, ages, now: datetime = _NOW) -> None:
     _write(store.path, [
-        {"alert_id": f"A{i}", "investigated_at": _aged(d), "verdict": "benign"}
+        {"alert_id": f"A{i}", "investigated_at": _aged(d, now),
+         "verdict": "benign"}
         for i, d in enumerate(ages)
     ])
 
@@ -373,6 +374,17 @@ def _args(**over):
     return SimpleNamespace(**base)
 
 
+def _cli_now() -> datetime:
+    """The clock the CLI seam actually reads.
+
+    `_run_rotate_history` passes no `now`, so the planner falls back to the
+    real clock. Records written for these tests must be aged from that same
+    clock: aged from the fixed `_NOW`, the "1 day old" record crossed the
+    90-day cutoff on 2026-11-14 and three tests failed with no code change.
+    """
+    return datetime.now(timezone.utc)
+
+
 async def test_dry_run_reports_the_move_and_changes_nothing(
     tmp_path, monkeypatch, capsys
 ):
@@ -381,7 +393,7 @@ async def test_dry_run_reports_the_move_and_changes_nothing(
     from soc_copilot.main import _run_rotate_history
 
     store = _store(tmp_path)
-    _investigations(store, [300, 1])
+    _investigations(store, [300, 1], now=_cli_now())
     before = store.path.read_text()
     _configure_store(monkeypatch, tmp_path)
 
@@ -400,7 +412,7 @@ async def test_the_runner_archives_and_reports_the_destination(
     from soc_copilot.main import _run_rotate_history
 
     store = _store(tmp_path)
-    _investigations(store, [300, 200, 1])
+    _investigations(store, [300, 200, 1], now=_cli_now())
     _configure_store(monkeypatch, tmp_path)
 
     await _run_rotate_history(_args())
@@ -422,10 +434,10 @@ async def test_the_runner_warns_about_what_it_held_back(
     from soc_copilot.main import _run_rotate_history
 
     store = _store(tmp_path)
-    _investigations(store, [300])
+    _investigations(store, [300], now=_cli_now())
     _write(store.dispositions_path, [
         {"alert_id": "A", "human_verdict": "true_positive",
-         "recorded_at": _aged(300)},
+         "recorded_at": _aged(300, _cli_now())},
     ])
     _configure_store(monkeypatch, tmp_path)
 
@@ -445,8 +457,10 @@ async def test_a_quiet_store_says_so_and_still_warns(
     from soc_copilot.main import _run_rotate_history
 
     store = _store(tmp_path)
-    _investigations(store, [1])
-    _write(store.dispositions_path, [{"alert_id": "A", "recorded_at": _aged(300)}])
+    _investigations(store, [1], now=_cli_now())
+    _write(store.dispositions_path, [
+        {"alert_id": "A", "recorded_at": _aged(300, _cli_now())},
+    ])
     _configure_store(monkeypatch, tmp_path)
 
     await _run_rotate_history(_args())
@@ -465,7 +479,7 @@ async def test_a_concurrent_writer_exits_nonzero_without_changing_anything(
     from soc_copilot.main import _run_rotate_history
 
     store = _store(tmp_path)
-    _investigations(store, [300, 1])
+    _investigations(store, [300, 1], now=_cli_now())
     before = store.path.read_text()
     _configure_store(monkeypatch, tmp_path)
 
@@ -474,7 +488,7 @@ async def test_a_concurrent_writer_exits_nonzero_without_changing_anything(
     def apply_after_an_append(plan):
         with store.path.open("a") as f:
             f.write(json.dumps(
-                {"alert_id": "LIVE", "investigated_at": _aged(0)}
+                {"alert_id": "LIVE", "investigated_at": _aged(0, _cli_now())}
             ) + "\n")
         return real_apply(plan)
 
@@ -761,8 +775,10 @@ async def test_a_partway_failure_does_not_claim_the_store_is_untouched(
     from soc_copilot.main import _run_rotate_history
 
     store = _store(tmp_path)
-    _investigations(store, [300, 1])
-    _write(store.closures_path, [{"alert_id": "C", "closed_at": _aged(300)}])
+    _investigations(store, [300, 1], now=_cli_now())
+    _write(store.closures_path, [
+        {"alert_id": "C", "closed_at": _aged(300, _cli_now())},
+    ])
     _configure_store(monkeypatch, tmp_path)
     # Make the SECOND file's temp path unwritable: a real OSError, raised
     # after investigations.jsonl has already been replaced.
@@ -786,12 +802,13 @@ async def test_the_report_names_rows_pinned_by_a_ruling(
     from soc_copilot.main import _run_rotate_history
 
     store = _store(tmp_path)
+    now = _cli_now()
     _write(store.path, [
-        {"alert_id": "RULED", "investigated_at": _aged(300)},
-        {"alert_id": "PLAIN", "investigated_at": _aged(300)},
+        {"alert_id": "RULED", "investigated_at": _aged(300, now)},
+        {"alert_id": "PLAIN", "investigated_at": _aged(300, now)},
     ])
     _write(store.dispositions_path, [
-        {"alert_id": "RULED", "recorded_at": _aged(299)},
+        {"alert_id": "RULED", "recorded_at": _aged(299, now)},
     ])
     _configure_store(monkeypatch, tmp_path)
 
