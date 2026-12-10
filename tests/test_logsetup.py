@@ -231,15 +231,24 @@ def test_journal_detection_requires_the_exact_devinode_match(monkeypatch):
 
     from soc_copilot import logsetup
 
+    fake_fd = 99
+
     class _FakeStderr:
         def fileno(self):
-            return 99
+            return fake_fd
+
+    # logsetup.os is the real os module, so this patch reaches every caller,
+    # pytest's own output capture included: pytest 9.2 reads st_size from
+    # os.fstat of its temp files. Fake only the fake stderr's descriptor.
+    real_fstat = logsetup.os.fstat
+
+    def _fstat(fd):
+        if fd == fake_fd:
+            return SimpleNamespace(st_dev=12, st_ino=34)
+        return real_fstat(fd)
 
     monkeypatch.setattr(logsetup.sys, "stderr", _FakeStderr())
-    monkeypatch.setattr(
-        logsetup.os, "fstat",
-        lambda fd: SimpleNamespace(st_dev=12, st_ino=34),
-    )
+    monkeypatch.setattr(logsetup.os, "fstat", _fstat)
     monkeypatch.setenv("JOURNAL_STREAM", "12:34")
     assert logsetup._stderr_is_journal() is True
     monkeypatch.setenv("JOURNAL_STREAM", "12:35")   # journal is a DIFFERENT fd
