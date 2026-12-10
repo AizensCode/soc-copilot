@@ -13,10 +13,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
+      # setup-uv stopped publishing major tags at v8, so this pins an exact
+      # release. Its releases are immutable, so the tag cannot move.
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Set up Python
         run: uv python install 3.12
