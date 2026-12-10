@@ -17,6 +17,7 @@ import json
 
 from anthropic import AsyncAnthropic
 
+from .claude_client import make_client
 from .config import settings
 from .history import AlertHistoryStore, open_store
 from .injection import scan_for_injection
@@ -128,7 +129,7 @@ class FollowUpSession:
     ) -> None:
         self.alert_id = alert_id
         self.history = history_store or open_store()
-        self.client = client or AsyncAnthropic(api_key=settings.ANTHROPIC_KEY)
+        self.client = client or make_client()
         grounding = build_grounding(self.history, alert_id)
         if grounding is None:
             raise KeyError(

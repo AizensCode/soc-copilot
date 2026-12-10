@@ -28,12 +28,14 @@ The fakes themselves are held to a standard, because a dishonest fake is worse t
 
 Elastic, TheHive and the webhook each hand-rolled the same client handling with no retry anywhere, so every transient blip was expensive. A refused connection during an Elastic push costs a full re-investigation, even though the model call is the part that already succeeded.
 
-`soc_copilot/httpio.py` is now the only answer to "how does this project retry?": one retry after a short fixed backoff. It is bounded by design, because an outage is the poll loop's problem. The rules:
+For soc-copilot's own HTTP clients, `soc_copilot/httpio.py` is now the only answer to "how does this project retry?": one retry after a short fixed backoff. It is bounded by design, because an outage is the poll loop's problem. The rules:
 
 - A connect failure always retries, since the request never reached the server and replaying it cannot double-apply anything.
 - Anything that may have reached the server (429/502/503/504, a read timeout) retries only where the call site declared the request `replayable`.
 
 That flag is named for what it asserts. Searches and fixed-value updates are replayable. Indexing a fresh `_doc` and creating a TheHive alert are not. The webhook page is not idempotent but is marked replayable anyway, because a duplicate page is an apology and a lost 03:00 page is the reason the channel exists.
+
+Claude calls go through the Anthropic SDK, which keeps its own retries, two per call, and `soc_copilot/claude_client.py` bounds them. anthropic 2.17.0 waits as long as a Retry-After header asks, up to 4,294,967 seconds, outside the request timeout, so one long value could stall a watch cycle for weeks. Every client now comes from that module and waits at most 60 seconds before a retry, the threshold 0.96.0 used, so a call spends at most two minutes waiting on top of its read timeouts. The cap overrides a private SDK method, so its test drives the SDK's real retry loop through a mock transport and fails if an update renames the method.
 
 ### The never-fatal contract
 

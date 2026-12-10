@@ -2,10 +2,9 @@
 import json
 import time
 
-from anthropic import AsyncAnthropic
-
 from .actions import propose_actions
 from .assets import match_assets
+from .claude_client import make_client
 from .config import settings
 from .history import AlertHistoryStore, open_store
 from .injection import scan_for_injection, scan_untrusted
@@ -67,7 +66,7 @@ class SOCCopilot:
         history_store: AlertHistoryStore | None = None,
         tools: ToolRegistry | None = None,
     ) -> None:
-        self.client = AsyncAnthropic(api_key=settings.ANTHROPIC_KEY)
+        self.client = make_client()
         # The agentic tool set. Injectable because which tools exist is an
         # INPUT to the investigation, not a constant: an eval needs the
         # internal-log backend under its own control (otherwise the verdict

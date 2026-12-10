@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 from anthropic import AsyncAnthropic
 
+from .claude_client import make_client
 from .config import settings
 from .history import AlertHistoryStore
 from .prompts.digest import DIGEST_SYSTEM_PROMPT
@@ -191,7 +192,7 @@ def render_quiet(data: dict) -> str:
 
 async def write_briefing(data: dict, client: AsyncAnthropic | None = None) -> str:
     """Narrate the assembled digest. The model sees only the data."""
-    client = client or AsyncAnthropic(api_key=settings.ANTHROPIC_KEY)
+    client = client or make_client()
     response = await client.messages.create(
         model=settings.MODEL,
         max_tokens=MAX_BRIEFING_TOKENS,
