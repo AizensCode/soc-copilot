@@ -12,7 +12,7 @@ services:
     env_file: .env            # secrets live here, never in the image
     # Flags are the operator's policy decisions — add --agentic,
     # --auto-close, --notify, --case, --dedup, --tiered here once each
-    # has earned trust in this environment (see README).
+    # has earned trust in this environment (see docs/usage.md).
     command: ["--watch", "60"]
     # A container gets a fresh random hostname on every recreate, and with
     # HISTORY_BACKEND=elastic the hostname is this instance's IDENTITY in

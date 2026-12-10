@@ -17,9 +17,10 @@ else. Every true positive, every hedge to inconclusive, every escalation,
 every whiff of adversarial content, every critical-severity alert is
 promoted to the strong model, whatever the cheap model concluded.
 
-The residual risk is the honest one, and it is stated plainly in the
-README: a cheap model that confidently mislabels a subtle attack as a
-benign false positive is believed, and the strong model never sees it.
+The residual risk is the honest one, and it is stated plainly in
+docs/design/autonomy.md: a cheap model that confidently mislabels a
+subtle attack as a benign false positive is believed, and the strong
+model never sees it.
 That is the fundamental tiering tradeoff. It is bounded by (a) never
 letting the cheap tier finalize a critical, (b) promoting on any
 non-clean signal the cheap pass itself surfaced, (c) a live calibration

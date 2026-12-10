@@ -2,7 +2,7 @@
 # Start (or restart) the local dev Elastic stack after a reboot.
 #
 # The tarball-installed Elasticsearch and Kibana run as plain user
-# processes (see README "Local Elastic dev stack"), so a WSL/host restart
+# processes (see docs/elastic-dev-stack.md), so a WSL/host restart
 # kills them. This brings both back and waits for health.
 #
 # Usage:

@@ -914,7 +914,7 @@ class ElasticBackend:
       scorecard's automation rate counts the whole desk's
       investigations against this instance's closures, so it UNDERSTATES
       automation in shared mode — the safe direction for that number,
-      and stated in the README rather than quietly corrected.
+      and stated in docs/design/memory.md rather than quietly corrected.
     - `watch_progress` (local) is one loop's cursor through its own
       cycle. Sharing it would let one instance resume — and re-push, and
       re-acknowledge — an alert another instance is working right now.

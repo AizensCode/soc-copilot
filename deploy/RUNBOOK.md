@@ -16,8 +16,8 @@ closure of high-confidence false positives behind a deterministic
 gate), `--notify` (webhook pages for escalations), `--case` (TheHive
 alerts), `--dedup` (suppress near-duplicate repeats), `--tiered`
 (cheap-model first pass), `--agentic` (tool-using investigations).
-Start with none of them; add each after it earns trust (the README's
-calibration story is the evidence trail).
+Start with none of them; add each after it earns trust (the
+[calibration notes](../docs/design/calibration.md) are the evidence trail).
 
 ## Everything it writes
 
