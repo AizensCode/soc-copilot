@@ -119,10 +119,10 @@ class _FakeCopilot:
         self._invs = invs
         self.investigated: list[str] = []
 
-    async def investigate(self, alert):
+    async def investigate(self, alert, attempt_id=None):
         self.investigated.append(alert.alert_id)
         inv = self._invs[alert.alert_id]
-        self.history.record(alert, inv)
+        self.history.record(alert, inv, attempt_id=attempt_id)
         return inv
 
 
@@ -453,9 +453,9 @@ async def test_drain_finishes_the_inflight_alert_and_leaves_the_rest(
     stop = asyncio.Event()
     orig = copilot.investigate
 
-    async def investigate_and_signal(alert):
+    async def investigate_and_signal(alert, **kwargs):
         stop.set()                          # the signal lands MID-alert
-        return await orig(alert)
+        return await orig(alert, **kwargs)
 
     copilot.investigate = investigate_and_signal
     seen: set[str] = set()
@@ -722,11 +722,16 @@ def _interrupted(tmp_path, alert, inv=None):
     KeyError instead of silently passing."""
     copilot = _FakeCopilot(tmp_path, {})
     # The watch loop claimed the alert, investigated it, and died before
-    # the Elastic writes: a "started" with no "completed". A bare history
-    # record is NOT this state (that is what a one-shot --from-elastic
-    # leaves) and is deliberately not resumable.
-    copilot.history.record_watch_progress(alert.alert_id, "d1", "started")
-    copilot.history.record(alert, inv or _closing_inv(alert.alert_id))
+    # the Elastic writes: a "started" with no "completed", and a record
+    # carrying that same attempt's id. A bare history record is NOT this
+    # state (that is what a one-shot --from-elastic leaves) and is
+    # deliberately not resumable.
+    copilot.history.record_watch_progress(
+        alert.alert_id, "d1", "started", attempt_id="att-1"
+    )
+    copilot.history.record(
+        alert, inv or _closing_inv(alert.alert_id), attempt_id="att-1"
+    )
     return copilot
 
 
@@ -754,6 +759,30 @@ async def test_a_resumed_alert_is_finished_without_a_second_model_call(
         r.levelname == "WARNING" and "resume" in r.message
         for r in caplog.records
     )
+
+
+async def test_a_resume_interrupted_again_is_still_resumed(tmp_path):
+    """A resume claims the alert under the interrupted attempt's own id.
+    Under a fresh id instead, a crash DURING the resume would leave a
+    claim that no record matches, and the next cycle would pay for the
+    very investigation the resume was saving."""
+    alert = _alert("A1")
+    copilot = _interrupted(tmp_path, alert)
+    source = _FakeSource()
+    source.fail_status_for.add("d1")
+
+    with pytest.raises(RuntimeError):                  # dies mid-resume
+        await _work(copilot, source, "d1", alert, set(), resume_window=30)
+
+    source.fail_status_for.clear()
+    # A fresh look would now succeed, so only the assertion can fail.
+    copilot._invs = {"A1": _closing_inv("A1")}
+    outcome = await _work(
+        copilot, source, "d1", alert, set(), resume_window=30
+    )
+
+    assert outcome == "resumed"
+    assert copilot.investigated == []                  # still no model call
 
 
 async def test_a_resume_writes_no_second_history_record(tmp_path):
@@ -982,6 +1011,57 @@ async def test_a_resumed_escalation_is_acknowledged_and_reaches_a_human(
     assert cases == ["A1"] and pages == [("A1", "case-1")]
 
 
+class _CannedModel:
+    """Stands in for the Anthropic client's `messages`: every call ends
+    the turn with one valid Investigation JSON, so the real SOCCopilot
+    runs its whole path offline, phase one and agentic alike."""
+
+    async def create(self, **kwargs):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=json.dumps({
+                "alert_id": "A1", "verdict": "false_positive",
+                "confidence": "high", "hypothesis": "h",
+                "attack_techniques": [], "suggested_pivots": [],
+                "escalation_recommended": False, "escalation_draft": None,
+                "reasoning_transcript": "r",
+            }))],
+            stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+        )
+
+
+class _CrashingSource:
+    """The crash: die the instant the FIRST Elastic write is attempted."""
+
+    async def push_investigation(self, *a, **k):
+        raise RuntimeError("SIGKILL-equivalent: nothing reached Elastic")
+
+
+def _real_copilot(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from soc_copilot.copilot import SOCCopilot
+
+    copilot = SOCCopilot(
+        history_store=AlertHistoryStore(tmp_path / "investigations.jsonl")
+    )
+    copilot.client = SimpleNamespace(messages=_CannedModel())
+    monkeypatch.setattr(main, "_maybe_open_case", _unreached)
+    monkeypatch.setattr(main, "_maybe_notify", _unreached)
+    return copilot
+
+
+def _quiet_alert(alert_id: str = "A1") -> Alert:
+    """No indicators, so the real copilot's enrichment has nothing to
+    look up and sends no request anywhere."""
+    return Alert(
+        alert_id=alert_id, timestamp=_T, source="edr", severity="high",
+        title=f"alert {alert_id}", raw_log={}, indicators={},
+    )
+
+
 async def test_the_real_investigate_records_before_anything_reaches_elastic(
     tmp_path, monkeypatch
 ):
@@ -996,36 +1076,8 @@ async def test_the_real_investigate_records_before_anything_reaches_elastic(
     every other test in this file would stay green even if the real one
     recorded LAST, which would make the resume path unreachable in
     production while looking perfectly tested."""
-    from types import SimpleNamespace
-
-    from soc_copilot.copilot import SOCCopilot
-
-    class _FakeMessages:
-        async def create(self, **kwargs):
-            return SimpleNamespace(
-                content=[SimpleNamespace(type="text", text=json.dumps({
-                    "alert_id": "A1", "verdict": "false_positive",
-                    "confidence": "high", "hypothesis": "h",
-                    "attack_techniques": [], "suggested_pivots": [],
-                    "escalation_recommended": False, "escalation_draft": None,
-                    "reasoning_transcript": "r",
-                }))],
-                stop_reason="end_turn",
-                usage=SimpleNamespace(input_tokens=10, output_tokens=5),
-            )
-
-    copilot = SOCCopilot(
-        history_store=AlertHistoryStore(tmp_path / "investigations.jsonl")
-    )
-    copilot.client = SimpleNamespace(messages=_FakeMessages())
-    monkeypatch.setattr(main, "_maybe_open_case", _unreached)
-    monkeypatch.setattr(main, "_maybe_notify", _unreached)
-
+    copilot = _real_copilot(tmp_path, monkeypatch)
     alert = _alert("A1")
-    # The crash: die the instant the FIRST Elastic write is attempted.
-    class _CrashingSource:
-        async def push_investigation(self, *a, **k):
-            raise RuntimeError("SIGKILL-equivalent: nothing reached Elastic")
 
     with pytest.raises(RuntimeError):
         await _work(copilot, _CrashingSource(), "d1", alert, set())
@@ -1036,6 +1088,70 @@ async def test_the_real_investigate_records_before_anything_reaches_elastic(
     found = find_resumable(copilot.history, alert)
     assert found is not None
     assert found[0].verdict == "false_positive"
+
+
+async def test_an_interrupted_agentic_run_stays_resumable(
+    tmp_path, monkeypatch
+):
+    """The agentic loop writes its record from its own code path
+    (copilot.py), so the attempt id has to reach it as much as it reaches
+    phase one. If it did not, the record would carry no id while the
+    claim carries one, and a crash in the push/status window would cost
+    a second full agentic investigation instead of a resume."""
+    copilot = _real_copilot(tmp_path, monkeypatch)
+    alert = _quiet_alert("A1")
+
+    with pytest.raises(RuntimeError):
+        await _work(copilot, _CrashingSource(), "d1", alert, set(),
+                    agentic=True)
+
+    from soc_copilot.resume import find_resumable
+
+    found = find_resumable(copilot.history, alert)
+    assert found is not None
+    assert found.investigation.verdict == "false_positive"
+
+
+@pytest.mark.parametrize("verdict, passes", [
+    ("false_positive", 1),     # clean and confident: the cheap pass finalizes
+    ("true_positive", 2),      # anything else is promoted to the strong model
+])
+async def test_an_interrupted_tiered_run_stays_resumable(
+    tmp_path, monkeypatch, verdict, passes
+):
+    """Tiered routing records exactly once, from one of two places: the
+    cheap pass's result when it finalizes, or the strong pass's when it
+    is promoted (copilot.investigate_tiered). Both records have to carry
+    the attempt id, so both branches run here. The passes themselves are
+    canned, because only the orchestrator writes the record."""
+    from soc_copilot.models import Telemetry
+
+    copilot = _real_copilot(tmp_path, monkeypatch)
+    models_asked: list[str] = []
+
+    async def canned_pass(alert, model=None, record=True, evidence=None):
+        assert record is False     # the tiers never record for themselves
+        models_asked.append(model)
+        return Investigation(
+            alert_id=alert.alert_id, verdict=verdict, confidence="high",
+            hypothesis="h", escalation_recommended=False,
+            telemetry=Telemetry(model=model, cost_usd=0.01,
+                                duration_seconds=1.0),
+        )
+
+    monkeypatch.setattr(copilot, "investigate", canned_pass)
+    alert = _quiet_alert("A1")
+
+    with pytest.raises(RuntimeError):
+        await _work(copilot, _CrashingSource(), "d1", alert, set(),
+                    tiered=True)
+
+    assert len(models_asked) == passes        # the intended branch ran
+    from soc_copilot.resume import find_resumable
+
+    found = find_resumable(copilot.history, alert)
+    assert found is not None
+    assert found.investigation.verdict == verdict
 
 
 async def test_a_failed_existence_check_still_completes_the_alert(tmp_path, caplog):
@@ -1094,6 +1210,67 @@ async def test_a_completed_alert_that_reopens_gets_a_fresh_look(tmp_path):
     assert copilot.investigated == ["A1", "A1"]      # really looked again
     assert "has_investigation" not in [c[0] for c in source.calls]
     assert source.status == {"d1": "acknowledged"}   # the new verdict routed
+
+
+async def test_a_reopened_alert_whose_fresh_look_failed_is_not_resumed(
+    tmp_path
+):
+    """The re-open case again, with one more step. The fresh look claims
+    the alert ("started") and then fails before recording anything, as a
+    model call that errors would. The latest ledger entry is that
+    attempt's "started", while the latest record is still the ORIGINAL
+    run's. Resuming from it would answer the analyst's re-open with the
+    verdict they just rejected and close the alert again, which is what
+    deploy/RUNBOOK.md promises never happens. The next cycle must look
+    afresh, because the record did not come from the attempt that was
+    interrupted."""
+    alert = _alert("A1")
+    copilot = _FakeCopilot(tmp_path, {"A1": _closing_inv("A1")})
+    source = _FakeSource()
+    await _work(copilot, source, "d1", alert, set(), resume_window=30)
+
+    # The analyst re-opens it. The fresh look dies before any record:
+    # with no canned verdict, the fake's investigate raises.
+    source.status.clear()
+    source.calls.clear()
+    copilot._invs = {}
+    with pytest.raises(KeyError):
+        await _work(copilot, source, "d1", alert, set(), resume_window=30)
+
+    copilot._invs = {"A1": _escalating_inv("A1")}
+    outcome = await _work(
+        copilot, source, "d1", alert, set(), resume_window=30
+    )
+
+    assert outcome == "worked"                       # not "resumed"
+    assert copilot.investigated == ["A1", "A1", "A1"]
+    assert source.status == {"d1": "acknowledged"}   # not closed again
+
+
+async def test_a_dry_run_record_is_not_resumed_by_the_watch_loop(tmp_path):
+    """A one-shot `--from-elastic` run records a verdict and leaves the
+    alert open. The watch loop then claims the alert and fails before
+    recording anything. Its "started" is now the latest ledger entry and
+    the dry run's record the latest record, and resuming would commit
+    the dry run's verdict, which deploy/RUNBOOK.md says the watch service
+    never does. The record has to come from the interrupted attempt
+    itself."""
+    alert = _alert("A1")
+    copilot = _FakeCopilot(tmp_path, {})
+    source = _FakeSource()
+    copilot.history.record(alert, _closing_inv("A1"))      # the dry run
+
+    with pytest.raises(KeyError):                          # no canned verdict
+        await _work(copilot, source, "d1", alert, set(), resume_window=30)
+
+    copilot._invs = {"A1": _escalating_inv("A1")}
+    outcome = await _work(
+        copilot, source, "d1", alert, set(), resume_window=30
+    )
+
+    assert outcome == "worked"                       # not "resumed"
+    assert copilot.investigated == ["A1", "A1"]
+    assert source.status == {"d1": "acknowledged"}   # not closed on the dry run
 
 
 async def test_a_completed_alert_is_marked_completed_in_the_ledger(tmp_path):

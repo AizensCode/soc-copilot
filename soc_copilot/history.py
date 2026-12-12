@@ -588,7 +588,11 @@ class AlertHistoryStore:
         return out
 
     def record_watch_progress(
-        self, alert_id: str, doc_id: str, phase: str
+        self,
+        alert_id: str,
+        doc_id: str,
+        phase: str,
+        attempt_id: str | None = None,
     ) -> None:
         """Append the watch loop's own progress on one alert: "started"
         before it commits to working the alert, "completed" once every
@@ -602,7 +606,12 @@ class AlertHistoryStore:
         an analyst RE-OPENS after a completed run is indistinguishable from
         one that never finished — both were misread as crashes (review
         catch, two lenses). A "started" with no "completed" is a crash and
-        nothing else.
+        nothing else, but it does not say how far the crashed attempt got.
+        `attempt_id` names the attempt making the claim, and that attempt's
+        investigation stamps the same id on its record; resume.py resumes
+        only when the latest claim and the latest record carry the same
+        one. An attempt that died before recording leaves an older record
+        on top, and that record is not this claim's.
 
         Sidecar file, same append-only pattern as closures. Last line per
         alert_id wins, so a re-opened alert simply gets a new started ->
@@ -614,6 +623,8 @@ class AlertHistoryStore:
             "at": datetime.now(timezone.utc).isoformat(),
             "writer": self.writer,
         }
+        if attempt_id is not None:
+            rec["attempt_id"] = attempt_id
         self._logs[WATCH_PROGRESS].append(rec)
 
     def watch_progress(self, alert_id: str) -> dict | None:
@@ -648,7 +659,12 @@ class AlertHistoryStore:
             self._watch_progress_seen = row + 1
         return self._watch_progress_view.get(alert_id)
 
-    def record(self, alert: Alert, investigation: Investigation) -> None:
+    def record(
+        self,
+        alert: Alert,
+        investigation: Investigation,
+        attempt_id: str | None = None,
+    ) -> None:
         """Append a record for a completed investigation.
 
         The summary fields (verdict, iocs, techniques...) are what memory
@@ -656,6 +672,12 @@ class AlertHistoryStore:
         exist so the copilot can later answer questions about its own
         reasoning (--ask) instead of remembering only its conclusion.
         Records written before these fields existed simply lack them.
+
+        `attempt_id` comes only from the watch loop. It names the attempt
+        whose investigation this is and matches that attempt's "started"
+        claim in the progress ledger, which is how a resume tells the
+        interrupted attempt's own record from an older one. Records
+        written anywhere else carry no id and are never resumed.
         """
         rec = {
             "alert_id": alert.alert_id,
@@ -685,6 +707,8 @@ class AlertHistoryStore:
             # readers that skip work on the strength of a record.
             "writer": self.writer,
         }
+        if attempt_id is not None:
+            rec["attempt_id"] = attempt_id
         self._logs[INVESTIGATIONS].append(rec)
 
     def latest_record(self, alert_id: str) -> dict | None:

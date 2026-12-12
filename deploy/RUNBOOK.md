@@ -384,19 +384,25 @@ verdict.
 What makes an alert resumable is the progress ledger, not guesswork: the
 loop writes `started` before it commits to an alert and `completed` once
 every effect has landed, and only a `started` with no `completed` is
-resumed. Two consequences worth knowing:
+resumed. The record it resumes must come from that same attempt: each
+attempt's id is written on its `started` line and on the investigation
+record it produces, and the two must match. Two consequences worth
+knowing:
 
 - **Re-opening an alert in Elastic to demand a second look always
   works.** A completed alert that comes back is investigated afresh, at
   any interval — the ledger says it finished, so it is not mistaken for
-  a crash. (This was the review's sharpest catch: an earlier version
-  inferred interruption from "recent record + still open", which silently
-  answered an analyst's re-open with the stale verdict, opened a second
-  TheHive case and paged twice.)
+  a crash. If that fresh look itself fails before recording anything,
+  the record on disk is still the earlier attempt's, so the next cycle
+  investigates the alert afresh again. (This was the review's sharpest
+  catch: an earlier version inferred interruption from "recent record +
+  still open", which silently answered an analyst's re-open with the
+  stale verdict, opened a second TheHive case and paged twice.)
 - **A one-shot `soc-copilot --from-elastic` run never seeds a resume.**
-  It records investigations without touching alert status, and it writes
-  no progress ledger entry, so the watch service will not later commit
-  that dry run's verdicts.
+  It records investigations without touching alert status, writes no
+  progress ledger entry, and stamps no attempt id on its records, so the
+  watch service will not later commit that dry run's verdicts, even when
+  the watch loop's own attempt on the same alert fails before recording.
 
 Resuming is additionally bounded to `RESUME_WINDOW_MINUTES` of the
 original investigation (default 30; set `RESUME_WINDOW_MINUTES=0` in
@@ -413,6 +419,10 @@ Upgrades
 are: stop, pull/rebuild, start; there are no migrations — the history
 files are append-only JSONL that new code reads as-is (records from
 before a field existed are handled explicitly, see the store's tests).
+One visible effect of upgrading to a version that stamps attempt ids: an
+alert whose run was interrupted before the upgrade gets a fresh
+investigation instead of a resume, because its ledger line and record
+carry no attempt id.
 
 ## Rotating the history
 

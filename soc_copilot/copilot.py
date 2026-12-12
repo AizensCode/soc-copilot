@@ -581,6 +581,7 @@ class SOCCopilot:
         model: str | None = None,
         record: bool = True,
         evidence: list[Evidence] | None = None,
+        attempt_id: str | None = None,
     ) -> Investigation:
         """Phase 1 entrypoint: pre-enrich, then one LLM call to write the report.
 
@@ -589,6 +590,10 @@ class SOCCopilot:
         history — the tiered orchestrator records the FINAL verdict once,
         not each tier. `evidence`, when supplied, reuses an earlier pass's
         enrichment instead of paying the external tool lookups again.
+        `attempt_id` is the watch loop's name for its attempt on this
+        alert, stamped on the record so a later resume can tell that
+        attempt's conclusion from an older one (soc_copilot/resume.py).
+        Callers outside the watch loop leave it out.
         """
         model = model or settings.MODEL
         started = time.monotonic()
@@ -708,7 +713,7 @@ class SOCCopilot:
             model=model,
         )
         if record:
-            self.history.record(alert, investigation)
+            self.history.record(alert, investigation, attempt_id=attempt_id)
         return investigation
 
     @staticmethod
@@ -748,6 +753,7 @@ class SOCCopilot:
         max_iterations: int = 15,
         model: str | None = None,
         record: bool = True,
+        attempt_id: str | None = None,
     ) -> Investigation:
         """Phase 2 entrypoint: model decides which tools to call.
 
@@ -757,7 +763,8 @@ class SOCCopilot:
 
         `model` and `record` behave as in `investigate` — tiered routing
         runs a cheap agentic pass and, on promotion, a strong one, and
-        records only the final verdict.
+        records only the final verdict. `attempt_id` is as in
+        `investigate` too.
         """
         model = model or settings.MODEL
         started = time.monotonic()
@@ -886,7 +893,9 @@ class SOCCopilot:
                     model=model,
                 )
                 if record:
-                    self.history.record(alert, investigation)
+                    self.history.record(
+                        alert, investigation, attempt_id=attempt_id
+                    )
                 return investigation
 
             if response.stop_reason == "max_tokens":
@@ -967,7 +976,10 @@ class SOCCopilot:
     # ------------------------------------------------------------------
 
     async def investigate_tiered(
-        self, alert: Alert, agentic: bool = False
+        self,
+        alert: Alert,
+        agentic: bool = False,
+        attempt_id: str | None = None,
     ) -> Investigation:
         """Investigate on the cheap model first; promote to the strong
         model unless the result is cleanly disposable (see
@@ -978,7 +990,8 @@ class SOCCopilot:
         saying which model finalized and why. On the phase-one path a
         promotion REUSES the cheap pass's enrichment rather than paying
         the external tool lookups twice; the agentic path re-runs its own
-        tool loop on the strong model.
+        tool loop on the strong model. The one record carries
+        `attempt_id`, as in `investigate`.
         """
         cheap = settings.TIER_CHEAP_MODEL
         strong = settings.MODEL
@@ -993,7 +1006,7 @@ class SOCCopilot:
         promote, reason = should_promote(first, alert)
         if not promote:
             first.telemetry.routing = f"{cheap} finalized — {reason}"
-            self.history.record(alert, first)
+            self.history.record(alert, first, attempt_id=attempt_id)
             return first
 
         if agentic:
@@ -1006,7 +1019,7 @@ class SOCCopilot:
             )
         self._add_tier_cost(final.telemetry, first.telemetry)
         final.telemetry.routing = f"{cheap} → {strong} — promoted: {reason}"
-        self.history.record(alert, final)
+        self.history.record(alert, final, attempt_id=attempt_id)
         return final
 
     @staticmethod

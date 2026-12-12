@@ -564,6 +564,32 @@ def test_progress_ledger_records_the_latest_phase_per_alert(tmp_path):
     assert store.watch_progress("A1")["phase"] == "started"
 
 
+def test_only_the_watch_loop_stamps_an_attempt_id_on_disk(tmp_path):
+    """Lines written without an attempt id keep their old shape, with no
+    `attempt_id` key at all, so a one-shot run's records look exactly as
+    they did before attempt ids existed. With an id, the record and the
+    ledger line both carry it, and that pair is what resume.py matches.
+    Catches a write of the key with a null value, which every resume test
+    would let through because a null id never matches."""
+    store = _store(tmp_path)
+    alert = _alert("A1", {"ips": ["9.9.9.9"]}, _T)
+    store.record(alert, _inv("A1"))
+    store.record_watch_progress("A1", "d1", "started")
+    store.record(alert, _inv("A1"), attempt_id="att-1")
+    store.record_watch_progress("A1", "d1", "started", attempt_id="att-1")
+
+    records = [
+        json.loads(line) for line in store.path.read_text().splitlines()
+    ]
+    ledger = [
+        json.loads(line)
+        for line in store.watch_progress_path.read_text().splitlines()
+    ]
+    assert ["attempt_id" in rec for rec in records] == [False, True]
+    assert ["attempt_id" in line for line in ledger] == [False, True]
+    assert records[1]["attempt_id"] == ledger[1]["attempt_id"] == "att-1"
+
+
 def test_progress_view_matches_a_full_rebuild_while_appending(tmp_path):
     """The view is folded incrementally (it is read once per alert per
     cycle, and rebuilding the whole map per call measured 6.9ms over a

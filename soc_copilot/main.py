@@ -91,6 +91,7 @@ import logging
 import os
 import signal
 import sys
+import uuid
 from pathlib import Path
 
 from .copilot import SOCCopilot
@@ -1042,7 +1043,11 @@ def _require_investigation_keys() -> None:
 
 
 async def _investigate(
-    copilot: SOCCopilot, alert: Alert, agentic: bool, tiered: bool = False
+    copilot: SOCCopilot,
+    alert: Alert,
+    agentic: bool,
+    tiered: bool = False,
+    attempt_id: str | None = None,
 ) -> Investigation:
     mode = "agentic — model decides tool calls" if agentic else (
         "phase one — fixed enrichment pipeline"
@@ -1050,13 +1055,15 @@ async def _investigate(
     if tiered:
         log.info("[mode: %s; tiered — cheap first pass, promote if in doubt]",
                  mode)
-        inv = await copilot.investigate_tiered(alert, agentic=agentic)
+        inv = await copilot.investigate_tiered(
+            alert, agentic=agentic, attempt_id=attempt_id
+        )
     else:
         log.info("[mode: %s]", mode)
         inv = (
-            await copilot.investigate_agentic(alert)
+            await copilot.investigate_agentic(alert, attempt_id=attempt_id)
             if agentic
-            else await copilot.investigate(alert)
+            else await copilot.investigate(alert, attempt_id=attempt_id)
         )
     from .actions import render_actions
 
@@ -1290,12 +1297,25 @@ async def _work_alert(
     appending a duplicate closure. The ledger makes the premise true by
     construction rather than by inference: a "completed" alert is never
     resumed, so a re-open gets the fresh look it asked for.
+
+    A claim alone is still not enough. An attempt can die after "started"
+    and before its own record, and then the latest record is an older
+    one: a completed run's from before a re-open, or a one-shot
+    `--from-elastic` run's. So every attempt carries an id, written on
+    its claim and on the record its investigation writes, and only a
+    matching pair is resumed. A resume claims the alert again under the
+    interrupted attempt's id, so a crash mid-resume stays resumable.
     """
     from .closure import should_auto_close
 
     outcome = "worked"
     investigation = None
     resumed_at = None
+    # Names this attempt on its claim in the progress ledger and on the
+    # record its investigation writes. A resume trusts a record only when
+    # the two match, because only then did the interrupted attempt itself
+    # reach that conclusion.
+    attempt_id = uuid.uuid4().hex
     if resume_window:
         from .resume import find_resumable
 
@@ -1303,6 +1323,10 @@ async def _work_alert(
         if found:
             investigation, resumed_at = found.investigation, found.investigated_at
             outcome = "resumed"
+            # Claim it again as the SAME attempt, so a crash during this
+            # resume leaves the record matching the claim and still
+            # resumable, instead of costing the model call it saves.
+            attempt_id = found.attempt_id
             # WARNING, not INFO: an alert acknowledged with a verdict this
             # process never computed is the one line an operator must be
             # able to find when reconstructing what a crash cost them.
@@ -1310,7 +1334,9 @@ async def _work_alert(
     # Step 0 of the ordering contract: claim the alert BEFORE spending
     # anything on it, so a crash from here to step 4 is legible as an
     # interruption rather than inferred from circumstance.
-    copilot.history.record_watch_progress(alert.alert_id, doc_id, "started")
+    copilot.history.record_watch_progress(
+        alert.alert_id, doc_id, "started", attempt_id=attempt_id
+    )
     if investigation is None and dedup_window:
         from .dedup import try_suppress
 
@@ -1320,7 +1346,9 @@ async def _work_alert(
             outcome = "borrowed"
             log.info("[dedup: %s — no model call spent]", suppressed_reason)
     if investigation is None:
-        investigation = await _investigate(copilot, alert, agentic, tiered)
+        investigation = await _investigate(
+            copilot, alert, agentic, tiered, attempt_id=attempt_id
+        )
     close, reason = (
         should_auto_close(investigation) if auto_close else (False, None)
     )
