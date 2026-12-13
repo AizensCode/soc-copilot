@@ -72,6 +72,20 @@ class Settings:
     # kill left the alert un-acknowledged in Elastic (soc_copilot/resume.py).
     # 0 disables resuming: every re-opened alert then gets a fresh look.
     RESUME_WINDOW_MINUTES: int = 30
+    # With --lease, several --watch instances can share one alert queue:
+    # one holds the lease and works the queue while the others stand by.
+    # This is where the lease lives, an index of its own because it holds
+    # coordination state and not data: one record per queue, updated in
+    # place. The rules this setting and the two below must meet are in
+    # soc_copilot/lease.py.
+    ELASTIC_LEASE_INDEX: str = "soc-copilot-leases"
+    # How long the lease may go unrenewed before a standby may take it,
+    # which is also about how long a queue waits after its watcher crashes.
+    LEASE_TTL_SECONDS: int = 300
+    # How long the active watcher's loop may go without progress before
+    # the lease is handed over. Without this limit a hung loop would hold
+    # the queue for as long as its process lives.
+    LEASE_STALL_SECONDS: int = 3600
     # Elastic SIEM integration — optional; the copilot runs fine without it.
     ELASTIC_URL: str | None = None
     ELASTIC_API_KEY: str | None = None
@@ -134,6 +148,7 @@ class Settings:
         # as env-overridable but silently weren't — only override when set.
         for name in ("ELASTIC_ALERTS_INDEX", "ELASTIC_RESULTS_INDEX",
                      "ELASTIC_EVENTS_INDEX", "ELASTIC_MEMORY_INDEX",
+                     "ELASTIC_LEASE_INDEX",
                      "HISTORY_PATH", "HISTORY_BACKEND", "INSTANCE_ID",
                      "MODEL", "TIER_CHEAP_MODEL", "LOG_FORMAT", "LOG_LEVEL"):
             if (val := os.environ.get(name)) is not None:
@@ -141,7 +156,8 @@ class Settings:
         # Integer settings: a typo must fail loudly at startup rather than
         # silently falling back to the default (which for a WINDOW would
         # mean quietly using a different policy than the operator set).
-        for name in ("CORRELATION_WINDOW_HOURS", "RESUME_WINDOW_MINUTES"):
+        for name in ("CORRELATION_WINDOW_HOURS", "RESUME_WINDOW_MINUTES",
+                     "LEASE_TTL_SECONDS", "LEASE_STALL_SECONDS"):
             if (raw := os.environ.get(name)) is not None:
                 try:
                     overrides[name] = int(raw)
