@@ -3,6 +3,7 @@
 Anything else is a 400, so an unplanned request cannot pass by accident.
 """
 import json
+import logging
 import re
 import threading
 from datetime import datetime
@@ -10,10 +11,11 @@ from datetime import datetime
 import httpx
 import pytest
 
-from soc_copilot.lease import lease_id
+from soc_copilot.lease import LeaseIndex, LeaseManager, lease_id
 
 ALERTS = "soc-alerts"
 URL = "http://es.test:9200"
+VOICE = logging.getLogger("soc_copilot.main").log          # the shell's, so caplog hears the lease
 
 _MAPPING = re.compile(r"^/([^/]+)/_mapping$")
 _CREATE = re.compile(r"^/([^/]+)/_create/([^/]+)$")
@@ -224,3 +226,13 @@ def _fits(kind, value):
 
 def _error(status, kind, reason):
     return httpx.Response(status, json={"error": {"type": kind, "reason": reason}, "status": status})
+
+
+def until_ended(event: threading.Event, seconds: float) -> bool:
+    """A renewer's wait that only its tenure's end interrupts, so no renewal happens behind a test's back."""
+    return event.wait()
+
+
+def manager(fake, who="host-a", *, clock, ttl=300, stall=3600, say=VOICE, wait=until_ended) -> LeaseManager:
+    index = LeaseIndex(URL, "key", fake.NAME, client=fake.client(who))
+    return LeaseManager(index, alerts_index=ALERTS, holder=who, ttl=ttl, stall=stall, say=say, clock=clock, wait=wait)

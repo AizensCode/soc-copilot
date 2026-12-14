@@ -17,7 +17,14 @@ holder.
 
 The design and its reasons are in docs/design/operations.md.
 """
+import asyncio
 import hashlib
+import logging
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import NamedTuple
 
 import httpx
@@ -427,3 +434,409 @@ class LeaseIndex:
 
 def _asked(answer: httpx.Response) -> str:
     return f"{answer.request.method} {answer.request.url.path}"
+
+
+# --- holding the lease ------------------------------------------------------
+
+
+class LeaseLost(RuntimeError):
+    """The watcher has no lease to work under any more, so it stands by.
+
+    The message is a whole log line. It says who has the lease now or why it
+    was let go and, when an alert was in flight, what of it was delivered.
+    """
+
+
+class Tenure:
+    """One spell of holding the lease.
+
+    Every spell gets its own, so whatever is still running from the last one
+    finds that one ended and cannot touch the next.
+
+    The loop reads it without a lock, because every attribute is written
+    whole and no rule needs two of them from the same moment.
+    """
+
+    def __init__(
+        self, version: Version, started: float, acquired_at: str
+    ) -> None:
+        self.version = version  # of our last write, as far as we know
+        self.started = started  # the manager's clock when it began
+        self.progress = started  # the loop's last stamp, on the same clock
+        self.acquired_at = acquired_at  # wall clock, for people
+        self.lost: str | None = None  # a sentence naming who has it now
+        self.given_up = False  # the stall rule let it go
+        self.ended = threading.Event()  # set by `end`, and wakes the renewer
+        self.reason: str | None = None  # why it ended
+        self.release_tried = False  # ending it tries once, landed or not
+        self.released = False  # a release has landed
+        self.thread: threading.Thread | None = None  # the renewer
+
+    @property
+    def held(self) -> bool:
+        return (
+            self.lost is None and not self.given_up and not self.ended.is_set()
+        )
+
+    def end(self, reason: str) -> None:
+        """End it. The first reason stands, because ending it twice is
+        normal: a `finally` further out does it again."""
+        if not self.ended.is_set():
+            self.reason = reason
+            self.ended.set()
+
+
+class LeaseManager:
+    """One watcher's hold on the lease of its queue.
+
+    The token says whether a lease is this manager's own. Every process makes
+    a new one, so a watcher never takes the lease of its predecessor, or of
+    another watcher under the same name, for its own.
+
+    One lock guards every request, and a method that needs several keeps it
+    from the first to the last. The loop's checks and the renewer write on
+    the same version, and only one of two such writes goes through. The lock
+    is taken only in worker threads: a method can keep it for two minutes,
+    and a blocked loop cannot hear a stop signal.
+
+    `create` and `take_over` begin the tenure before they let the lock go,
+    and `end_tenure` looks for a tenure only once it has the lock. So a lease
+    won while Ctrl+C was landing is released, as long as its worker had the
+    lock before the release did, although the task that asked for it is
+    gone. One whose worker reached the lock later still wins, and that lease
+    lapses a TTL after it was written, as after a crash.
+
+    `say` is the shell's logger, because a library module has no voice of its
+    own (soc_copilot/logsetup.py). `clock` is a monotonic one, because a wall
+    clock can be set forward. `wait` is how the renewer sleeps.
+    """
+
+    def __init__(
+        self,
+        index: LeaseIndex,
+        *,
+        alerts_index: str,
+        holder: str,
+        ttl: int,
+        stall: int,
+        say: Callable[[int, str], None],
+        clock: Callable[[], float] = time.monotonic,
+        wait: Callable[[threading.Event, float], bool] = threading.Event.wait,
+    ) -> None:
+        self.index = index
+        self.alerts_index = alerts_index
+        self.holder = holder
+        self.ttl = ttl
+        self.stall = stall
+        self.say = say
+        self.clock = clock
+        self.token = uuid.uuid4().hex
+        self.id = lease_id(alerts_index)
+        self.tenure: Tenure | None = None  # the last one stays after its end
+        self._wait = wait
+        self._lock = threading.Lock()
+
+    @property
+    def held(self) -> bool:
+        """Whether this watcher has the lease, as far as it knows."""
+        tenure = self.tenure
+        return tenure is not None and tenure.held
+
+    # These block, so the loop calls them through asyncio.to_thread.
+
+    def read(self) -> LeaseDoc | None:
+        """The lease as it is now, or None when there is none."""
+        with self._lock:
+            return self.index.read(self.id)
+
+    def ensure_index(self) -> None:
+        with self._lock:
+            self.index.ensure()
+
+    def check_access(self) -> None:
+        """Try everything that leasing asks of the key, without touching the
+        lease. What is wrong then shows at startup, and not when a standby
+        has to take over."""
+        # One probe per instance, so a restart leaves nothing behind.
+        probe_id = "probe-" + hashlib.sha256(self.holder.encode()).hexdigest()
+        with self._lock:
+            self.index.ensure()
+            self.index.probe(probe_id, self._body(reason="probe"))
+
+    def create(self) -> bool:
+        """Take the lease where there is none. False when another watcher
+        was faster."""
+        with self._lock:
+            # The clock is read before the write goes out. A standby may see
+            # the lease from then on, and that is when its wait begins.
+            started, body = self.clock(), self._body()
+            version = self.index.create(self.id, body)
+            if version is None:
+                seen = self.index.read(self.id)
+                if seen is None:
+                    raise self._error(
+                        "the lease could not be created, and there is none to "
+                        "read. The index is missing and a write may not "
+                        "create it, or somebody has just deleted it",
+                        brief="the index is missing",
+                    )
+                if self._lost_to(seen):
+                    return False
+                version = seen.version
+            self.tenure = Tenure(version, started, body["acquired_at"])
+            return True
+
+    def take_over(self, seen: LeaseDoc) -> bool:
+        """Take the lease from the holder that `seen` shows. False when it
+        has changed since it was read."""
+        with self._lock:
+            started, body = self.clock(), self._body()
+            version = self.index.replace(self.id, body, seen.version)
+            if version is None:
+                there = self.index.read(self.id)
+                if self._lost_to(there):
+                    return False
+                version = there.version
+            self.tenure = Tenure(version, started, body["acquired_at"])
+            return True
+
+    # These run on the event loop.
+
+    def adopt(self, seen: LeaseDoc) -> None:
+        """Begin a tenure on a lease that is this manager's own already. A
+        write that landed with its answer lost leaves one behind, and so does
+        a release that failed."""
+        self.tenure = Tenure(seen.version, self.clock(), _now())
+
+    def stamp(self) -> None:
+        """Note that the loop is getting somewhere. The stall rule counts
+        from the last stamp."""
+        tenure = self.tenure
+        if tenure is not None:
+            tenure.progress = self.clock()
+
+    async def hold_check(self) -> None:
+        """Renew the lease now, before the loop starts on anything new.
+
+        Raises `LeaseLost` when there is no lease to work under, and
+        `LeaseError` when the renewal could not be confirmed. The lease is
+        still held then, but nothing may start on it.
+        """
+        # This counts whatever becomes of the request: a loop that keeps
+        # asking through a long outage is not a stalled one.
+        self.stamp()
+        await asyncio.to_thread(self._confirm, self.tenure)
+
+    async def fence(self, delivered: str) -> None:
+        """The same check right before an effect.
+
+        A standby waits out a full TTL from the write this sends, and
+        MIN_TTL_SECONDS is chosen so that the effect is over by then.
+        `delivered` says what of the alert is out already, for `LeaseLost`.
+        """
+        self.stamp()
+        await asyncio.to_thread(self._confirm, self.tenure, delivered)
+
+    async def end_tenure(self, reason: str) -> None:
+        """End the tenure and release its lease, if there is any to release.
+
+        It tries once per tenure, because a silent cluster holds up every try
+        for 41 seconds and a supervisor waits only so long. Nothing that goes
+        wrong is raised: this runs while a watcher stops or fails, and an
+        exception from here would hide why.
+        """
+        tenure = self.tenure
+        if tenure is not None:
+            # Now and without the lock. A renewal may be out, and the renewer
+            # must not start another while the release waits for that one.
+            tenure.end(reason)
+        try:
+            # Without a tenure too, because a create or a takeover may be out.
+            await asyncio.to_thread(self._let_go, reason)
+        except Exception as e:  # no thread could be started for it
+            self._warn_of_lapse(e)
+
+    def describe(self) -> str:
+        """For the startup line. Watchers of one queue that do not share a
+        lease show up when these lines are compared."""
+        return (
+            f"lease {self.index.name}/{self.id[:8]}, TTL {self.ttl}s, "
+            f"stall limit {self.stall}s, holder {self.holder}, "
+            f"token {self.token[:8]}"
+        )
+
+    # These run in a worker thread.
+
+    def _confirm(
+        self, tenure: Tenure | None, delivered: str | None = None
+    ) -> None:
+        """Renew the lease of this tenure, or raise `LeaseLost` when it has
+        none any more."""
+        with self._lock:
+            if tenure is not None and tenure.held:
+                self._rewrite(tenure)
+            if tenure is None or not tenure.held:
+                raise LeaseLost(self._lost_line(tenure, delivered))
+            # Stamped again before the lock is let go. The stall rule reads
+            # the stamp under the lock, so the effect behind a fence has a
+            # full stall limit from here.
+            tenure.progress = self.clock()
+
+    def _let_go(self, reason: str) -> None:
+        """What `end_tenure` does in its thread."""
+        try:
+            with self._lock:
+                tenure = self.tenure
+                if tenure is None:
+                    return
+                tenure.end(reason)  # one that began while this waited
+                if tenure.lost or tenure.released or tenure.release_tried:
+                    return
+                # Noted here and not on the loop, because a job whose caller
+                # is cancelled before a thread picks it up never runs.
+                tenure.release_tried = True
+                self._rewrite(
+                    tenure, "stall" if tenure.given_up else tenure.reason
+                )
+        except Exception as e:
+            # Said from here, because a caller that was cancelled meanwhile
+            # hears nothing.
+            self._warn_of_lapse(e)
+
+    # These need the lock to be held already.
+
+    def _rewrite(self, tenure: Tenure, reason: str | None = None) -> None:
+        """Write the lease again: a renewal or, with a reason, a release.
+
+        A refusal is settled by reading the lease. A release that finds it
+        ours and released is done, because a try of it landed already.
+        Otherwise, when it is not ours any more, `lost` says who has it. When
+        it is, an earlier write of ours landed and only its answer was lost,
+        so we write once more on the version read. The earlier write is not
+        enough by itself: a standby may have been counting from it for a
+        while, and a fence promises a full TTL.
+
+        Refused a second time, a renewal is an error, for the same reason: it
+        never succeeds on a version it did not write itself. A release reads
+        the lease once more and goes by the same rule, because all it needs
+        is a released lease of ours, and its last try may have landed with
+        only its answer lost. Only a lease that still reads as ours and held
+        is an error then.
+        """
+        if self._put(tenure, reason):
+            return
+        seen = self.index.read(self.id)
+        if self._settled(tenure, seen, reason):
+            return
+        tenure.version = seen.version
+        if self._put(tenure, reason):
+            return
+        if reason is not None:
+            seen = self.index.read(self.id)
+            if self._settled(tenure, seen, reason):
+                return
+        raise self._error(
+            "the write was refused twice, although the lease read in "
+            "between is this watcher's own",
+            brief="refused twice",
+        )
+
+    def _settled(
+        self, tenure: Tenure, seen: LeaseDoc | None, reason: str | None
+    ) -> bool:
+        """Whether the lease read after a refused write settles that write.
+
+        It does for a release that finds its own lease released, and for a
+        lease that is not ours any more, which `lost` then names. A lease
+        that is ours and held settles nothing. Every read in `_rewrite` comes
+        here, so that one rule judges them all.
+        """
+        ours = seen is not None and seen.token == self.token
+        if reason is not None and ours and seen.released:
+            tenure.released = True  # it had landed already
+            return True
+        tenure.lost = self._lost_to(seen)
+        return tenure.lost is not None
+
+    def _put(self, tenure: Tenure, reason: str | None) -> bool:
+        """Send that write, on the version of the tenure. False when it is
+        refused."""
+        version = self.index.replace(
+            self.id, self._body(tenure.acquired_at, reason), tenure.version
+        )
+        if version is None:
+            return False
+        tenure.version = version
+        if reason is not None:
+            tenure.released = True
+        return True
+
+    # What is written and what is said.
+
+    def _body(
+        self, acquired_at: str | None = None, reason: str | None = None
+    ) -> dict:
+        """The lease as this manager writes it, and always the whole of it,
+        because a write replaces the document. With a reason it is released."""
+        now = _now()
+        return {
+            "holder": self.holder,
+            "token": self.token,
+            "released": reason is not None,
+            "released_reason": reason,
+            "alerts_index": self.alerts_index,
+            "acquired_at": acquired_at or now,
+            "renewed_at": now,
+        }
+
+    def _lost_to(self, seen: LeaseDoc | None) -> str | None:
+        """Who has the lease now, as a sentence, or None when it is ours."""
+        if seen is None:
+            return "nobody has it now, because it was deleted"
+        if seen.token is None:
+            return (
+                "nobody can tell who has it now, because its document does "
+                "not read as a lease"
+            )
+        if seen.released:
+            return f"nobody has it now, because {seen.holder} released it"
+        if seen.token == self.token:
+            return None
+        if seen.holder == self.holder:
+            return f"another process running as {seen.holder} has it now"
+        return f"{seen.holder} has it now"
+
+    def _lost_line(self, tenure: Tenure | None, delivered: str | None) -> str:
+        """The message of a `LeaseLost`."""
+        if tenure is None:
+            why = "this watcher has not taken it"
+        elif tenure.lost:
+            why = tenure.lost
+        elif tenure.given_up:
+            why = (
+                f"it was given up, because the watch loop made no progress "
+                f"for {self.stall}s"
+            )
+        else:
+            why = f"this watcher let it go ({tenure.reason})"
+        if delivered:
+            why = f"{why}; {delivered}"
+        return f"Lost the lease on {self.alerts_index}: {why}."
+
+    def _warn_of_lapse(self, error: Exception) -> None:
+        self.say(
+            logging.WARNING,
+            f"Could not release the lease, so it will lapse {self.ttl}s "
+            f"after its last renewal: {error}",
+        )
+
+    def _error(self, what: str, *, brief: str) -> LeaseError:
+        return LeaseError(
+            f"lease index {self.index.name!r}: {what}",
+            brief=brief,
+            outage=False,
+        )
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()

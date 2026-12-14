@@ -2,7 +2,12 @@
 
     uv run pytest tests/test_lease.py -v
 """
+import asyncio
 import dataclasses
+import hashlib
+import logging
+import threading
+from datetime import datetime
 
 import httpx
 import pytest
@@ -12,12 +17,13 @@ from soc_copilot.config import Settings
 from soc_copilot.lease import (
     LeaseError,
     LeaseIndex,
+    LeaseLost,
     Version,
     http_client,
     lease_id,
     settings_problem,
 )
-from tests.fake_lease import ALERTS, URL, FakeLeaseIndex
+from tests.fake_lease import ALERTS, URL, Clock, FakeLeaseIndex, manager
 
 
 @pytest.fixture(autouse=True)
@@ -249,3 +255,245 @@ def test_a_probe_that_vanishes_is_an_error():
     with pytest.raises(LeaseError) as caught:
         _index(fake).probe("probe-1", BODY)
     assert caught.value.outage is False
+
+
+# --- holding the lease -------------------------------------------------------
+
+
+def _boom(*a, **k):
+    raise ValueError("boom")
+
+
+def _levels(caplog, level):
+    return [r.getMessage() for r in caplog.records if r.levelname == level]
+
+
+def _pair():
+    fake, clock = FakeLeaseIndex(), Clock()
+    return fake, clock, manager(fake, "host-a", clock=clock), manager(fake, "host-b", clock=clock)
+
+
+def test_the_first_create_holds_the_lease():
+    fake, _, a, b = _pair()
+    assert a.create() is True and a.held
+    assert b.create() is False and not b.held
+    doc = fake.lease()
+    assert (doc["holder"], doc["token"], doc["released"], doc["alerts_index"]) == ("host-a", a.token, False, ALERTS)
+    assert a.token != b.token
+    assert fake.requests[0][2] == f"/{NAME}/_create/{hashlib.sha256(ALERTS.encode()).hexdigest()}"
+
+
+def test_the_startup_check_creates_a_strict_index_and_takes_no_lease():
+    fake = FakeLeaseIndex(auto_create=False)
+    for _ in range(2):                                  # a restart overwrites its own probe
+        manager(fake, clock=Clock()).check_access()
+    assert fake.mappings[NAME]["dynamic"] == "strict" and fake.lease() is None
+    probes = {(path.split("?")[0], body["released"]) for _, method, path, body in fake.requests if method == "PUT" and "/_doc/" in path}
+    assert len(probes) == 1 and all(released for _, released in probes)
+
+
+async def test_it_records_when_it_was_taken_and_last_renewed():
+    fake, _, a, _ = _pair()
+    a.create()
+    await a.hold_check()
+    taken, renewed = fake.writes()
+    assert renewed["acquired_at"] == taken["acquired_at"]
+    times = [datetime.fromisoformat(t) for t in (taken["acquired_at"], taken["renewed_at"], renewed["renewed_at"])]
+    assert times == sorted(times) and times[0].tzinfo is not None
+
+
+def test_a_create_refused_with_nothing_there_is_an_error():
+    a = manager(FakeLeaseIndex(auto_create=False), clock=Clock())
+    with pytest.raises(LeaseError, match=NAME):
+        a.create()
+    assert not a.held
+
+
+async def test_a_takeover_is_conditional_on_exactly_the_version_read():
+    fake, _, a, b = _pair()
+    a.create()
+    seen = b.read()
+    await a.hold_check()                                # a renewal lands first
+    assert b.take_over(seen) is False and not b.held
+    assert fake.lease()["holder"] == "host-a"
+    assert b.take_over(b.read()) is True and b.held
+    with pytest.raises(LeaseLost, match="host-b"):
+        await a.hold_check()
+    seen = b.read()
+    fake.drop_index()
+    assert a.take_over(seen) is False                   # nothing there to take over
+
+
+async def test_a_lost_answer_is_settled_by_the_token():
+    fake, _, a, b = _pair()
+    fake.lose_answers()
+    assert a.create() is True
+    fake.lose_answers()
+    await a.hold_check()
+    assert len(fake.writes()) == 3                      # the check wrote once more on the version it adopted
+    fake.lose_answers()
+    await a.end_tenure("stop")
+    assert fake.lease()["released"] is True and len(fake.writes()) == 4
+    fake.lose_answers()
+    assert b.take_over(b.read()) is True
+    assert fake.lease()["holder"] == "host-b" and len(fake.writes()) == 5
+    await b.hold_check()                                # on the version it read back
+    assert len(fake.writes()) == 6
+
+
+async def test_every_check_is_a_write_of_its_own():
+    fake, _, a, _ = _pair()
+    a.create()
+    for _ in range(2):
+        await a.hold_check()
+    for _ in range(2):
+        await a.fence("nothing was delivered")
+    assert len(fake.writes()) == 5
+
+
+async def test_a_fence_never_passes_on_an_earlier_write():
+    fake, _, a, _ = _pair()
+    a.create()
+    fake.lose_answers(2)
+    with pytest.raises(LeaseError):
+        await a.hold_check()                            # it landed, and nobody told us
+    assert len(fake.writes()) == 2
+    fake.before("GET", lambda: fake.fail(503, writes_only=True))
+    with pytest.raises(LeaseError):
+        await a.fence("nothing was delivered")          # our token is there, but this fence wrote nothing
+    assert a.held                                       # unconfirmed is not lost
+
+
+async def test_a_renewal_refused_twice_is_an_error_not_a_loss():
+    fake, _, a, _ = _pair()
+    a.create()
+    fake.before("PUT", fake.touch, times=2)
+    with pytest.raises(LeaseError):
+        await a.hold_check()
+    assert a.held
+
+
+@pytest.mark.parametrize("change", [
+    {"holder": "host-b", "token": "other"}, {"token": "a twin's"}, {"released": True}, {"token": 7},
+])
+async def test_a_lease_that_is_not_ours_any_more_is_lost(change):
+    fake, _, a, _ = _pair()
+    a.create()
+    fake.plant(fake.lease() | change)
+    with pytest.raises(LeaseLost, match="nothing was delivered"):
+        await a.fence("nothing was delivered")
+    assert not a.held
+    sent = len(fake.requests)
+    with pytest.raises(LeaseLost) as caught:
+        await a.hold_check()
+    assert "None" not in str(caught.value)              # no alert was in flight, so nothing about one
+    await a.end_tenure("stop")                          # a successor's lease is left alone
+    assert len(fake.requests) == sent
+
+
+async def test_a_deleted_lease_is_lost_and_its_auto_created_index_still_works():
+    fake, _, a, b = _pair()
+    b.ensure_index()
+    a.create()
+    fake.drop_index()
+    with pytest.raises(LeaseLost):
+        await a.hold_check()
+    assert fake.mappings[NAME].get("dynamic") != "strict"
+    b.ensure_index()
+    assert b.create() is True
+    await b.hold_check()
+
+
+async def test_a_release_keeps_the_holder_and_says_why():
+    fake, _, a, _ = _pair()
+    a.create()
+    held = fake.lease()
+    await a.end_tenure("watchdog")
+    let_go = fake.lease()
+    assert (let_go["released"], let_go["released_reason"]) == (True, "watchdog")
+    assert (let_go["holder"], let_go["token"]) == (held["holder"], held["token"])
+    assert not a.held
+    await a.end_tenure("error")                         # the outer finally calls it again
+    assert fake.lease()["released_reason"] == "watchdog" and len(fake.writes()) == 2
+
+
+async def test_a_release_goes_through_on_a_version_it_did_not_know():
+    fake, _, a, _ = _pair()
+    a.create()
+    fake.touch()                                        # an earlier renewal landed and its answer was lost
+    await a.end_tenure("stop")
+    assert fake.lease()["released"] is True
+
+
+@pytest.mark.parametrize("trouble", [
+    lambda fake: fake.fail(503), lambda fake: fake.before("PUT", _boom),
+    lambda fake: fake.before("PUT", fake.touch, times=2),               # refused twice
+])
+async def test_a_release_that_fails_warns_once_and_never_raises(caplog, trouble):
+    fake, _, a, _ = _pair()
+    a.create()
+    trouble(fake)
+    await a.end_tenure("stop")
+    assert len(_levels(caplog, "WARNING")) == 1 and not a.held
+    sent = len(fake.requests)
+    await a.end_tenure("error")                         # one try per tenure
+    assert len(fake.requests) == sent
+
+
+async def test_the_lease_speaks_only_through_the_voice_it_was_given(caplog):
+    """Library modules here never log; the shell is the one narrator (soc_copilot/logsetup.py)."""
+    fake, said = FakeLeaseIndex(), []
+    a = manager(fake, clock=Clock(), say=lambda level, text: said.append(level))
+    a.create()
+    fake.fail(503)
+    await a.end_tenure("stop")
+    assert said == [logging.WARNING] and caplog.records == []
+
+
+async def test_the_loop_asks_through_a_worker_thread():
+    """A request can take 41 s, and a blocked loop cannot hear a stop signal."""
+    fake, _, a, _ = _pair()
+    await asyncio.to_thread(a.create)
+    await a.hold_check()
+    await a.fence("nothing was delivered")
+    await a.end_tenure("stop")
+    assert len(fake.writes()) == 4 and threading.get_ident() not in fake.threads
+
+
+async def test_ending_without_a_lease_asks_nothing():
+    fake, _, a, _ = _pair()
+    await a.end_tenure("error")
+    assert fake.requests == []
+
+
+async def test_ctrl_c_while_the_write_is_in_flight_still_releases():
+    fake, _, a, _ = _pair()
+    arrived, go = threading.Event(), threading.Event()
+    fake.before("PUT", lambda: (arrived.set(), go.wait(5)))
+    acquiring = asyncio.create_task(asyncio.to_thread(a.create))
+    await asyncio.to_thread(arrived.wait, 5)
+    acquiring.cancel()
+    ending = asyncio.create_task(a.end_tenure("error"))
+    early, _ = await asyncio.wait({ending}, timeout=0.2)
+    go.set()
+    await ending
+    assert not early                                    # it waited for the write
+    assert fake.lease()["released_reason"] == "error"
+
+
+async def test_a_released_lease_can_be_taken_back_by_the_same_process():
+    fake, _, a, _ = _pair()
+    a.create()
+    await a.end_tenure("stall")
+    seen = a.read()
+    fake.touch()
+    assert a.take_over(seen) is False and not a.held    # refused, and its own token there is a released one
+    assert a.take_over(a.read()) is True and a.held
+    await a.hold_check()
+    assert fake.lease()["released"] is False and fake.lease()["released_reason"] is None
+
+
+def test_describe_names_everything_watchers_must_share():
+    _, _, a, _ = _pair()
+    for part in (NAME, lease_id(ALERTS)[:8], "300", "3600", "host-a", a.token[:8]):
+        assert part in a.describe()
