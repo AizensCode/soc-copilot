@@ -10,7 +10,7 @@ import pytest
 from soc_copilot import httpio
 from soc_copilot.history import AlertHistoryStore
 from soc_copilot.lease import LeaseDoc, Version
-from soc_copilot.standby import Expiry, Standby, mark_interrupted_lost
+from soc_copilot.standby import READ_SECONDS, Expiry, Standby, mark_interrupted_lost
 from tests.fake_lease import ALERTS, Clock, FakeLeaseIndex, manager
 
 # --- the tenure rule ---------------------------------------------------------
@@ -131,14 +131,56 @@ async def test_a_released_lease_is_taken_at_once(tmp_path, reason):
     assert (took.how, took.previous, took.reason) == ("released", "host-a", reason)
 
 
-async def test_its_own_released_lease_is_taken_like_any_other(tmp_path):
+@pytest.mark.parametrize("reason", ["stop", "stall"])
+async def test_its_own_released_lease_is_taken_like_any_other(tmp_path, reason):
     fake, clock = FakeLeaseIndex(), Clock()
     b = _standby(fake, clock, tmp_path)
     b.lease.create()
-    await b.lease.end_tenure("stall")
+    await b.lease.end_tenure(reason)
     took = await b.check()
-    assert (took.how, took.previous, took.reason) == ("released", "host-b", "stall")
+    assert (took.how, took.previous, took.reason) == ("released", "host-b", reason)
     assert b.lease.held and fake.lease()["released"] is False
+
+
+@pytest.mark.parametrize("reason", ["watchdog", "error"])
+async def test_a_watcher_restarted_after_a_sick_exit_lets_the_standby_go_first(tmp_path, reason):
+    """A sick active watcher exits 2 and releases, and that release is how the queue reaches a
+    healthy standby. A supervisor that restarts at once has the new process read the lease a few
+    seconds later under the same instance id. Taken back then, the queue would go back to the
+    watcher that was sick, while the standby, which reads every READ_SECONDS, waited its turn."""
+    fake, clock = FakeLeaseIndex(), Clock()
+    a = manager(fake, "host-a", clock=clock)
+    assert a.create()
+    b = _standby(fake, clock, tmp_path, "host-b")
+    assert await b.check() is None                      # the healthy standby's read, with host-a alive
+    clock.advance(1)
+    await a.end_tenure(reason)                          # the sick watcher exits 2 and releases
+    assert fake.lease()["released"] and fake.lease()["released_reason"] == reason
+    clock.advance(2)                                    # the supervisor's restart: a new process, a new token
+    again = _standby(fake, clock, tmp_path, "host-a")
+    assert again.lease.token != a.token
+    took = await again.check()
+    assert took is None, f"the restarted watcher took its own lease back: {took}"
+    clock.advance(READ_SECONDS - 3)                     # the standby's next read, 10 s after its last
+    took = await b.check()
+    assert took is not None and (took.how, took.previous, took.reason) == ("released", "host-a", reason)
+    assert fake.lease()["token"] == b.lease.token
+
+
+@pytest.mark.parametrize("reason", ["watchdog", "error"])
+async def test_a_lone_watcher_takes_its_own_sick_release_back_two_reads_later(tmp_path, caplog, reason):
+    """With nobody else to take it, the wait costs a lone watcher twenty seconds, and it says why once."""
+    caplog.set_level("INFO", logger="soc_copilot")
+    fake, clock = FakeLeaseIndex(), Clock()
+    await _held_by(fake, clock, "host-b").end_tenure(reason)    # its predecessor, before the restart
+    b = _standby(fake, clock, tmp_path)
+    for _ in range(2):
+        assert await b.check() is None
+        clock.advance(READ_SECONDS)
+    took = await b.check()
+    assert (took.how, took.previous, took.reason) == ("released", "host-b", reason)
+    [line] = _levels(caplog, "INFO")
+    assert "host-b" in line and reason in line and "another watcher for 20s" in line
 
 
 async def test_its_own_unreleased_lease_is_simply_kept(tmp_path):
@@ -229,6 +271,28 @@ async def test_an_outage_starts_when_the_read_that_failed_was_sent(tmp_path):
     assert await b.check() is None
     clock.advance(1)
     assert (await b.check()).how == "lapsed"
+
+
+async def test_a_404_that_is_not_elasticsearch_is_a_failed_read(tmp_path):
+    """Read as no lease, a proxy's 404 page would start the count again, check the index and
+    mark the ledger's interrupted runs lost, all for an answer nobody can use."""
+    fake, clock = FakeLeaseIndex(), Clock()
+    _held_by(fake, clock)
+    b = _standby(fake, clock, tmp_path)
+    _claim(b.history)
+    for _ in range(29):
+        assert await b.check() is None
+        clock.advance(10)                               # 290 s into its count
+    fake.fail(404, foreign=True, times=1)
+    sent = len(fake.requests)
+    assert await b.check() is None
+    assert [method for _, method, _, _ in fake.requests[sent:]] == ["GET"]     # no index check and no create
+    assert b.report().crashed and b.history.watch_progress("A1")["phase"] == "started"
+    clock.advance(10)
+    assert await b.check() is None                      # the ten seconds of that read count as an outage
+    clock.advance(10)
+    took = await b.check()
+    assert (took.how, took.unrenewed) == ("lapsed", 300)
 
 
 @pytest.mark.parametrize("situation", ["none", "released", "lapsed", "unreadable"])

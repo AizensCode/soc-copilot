@@ -856,11 +856,12 @@ async def test_every_standby_line_speaks_for_a_standby(monkeypatch, caplog):
     assert caught.value.code == 2
     for _ in range(2):                                  # recovered, then simply healthy
         await _judge(dog, CycleReport(), standby=True)
+    nobody = "If no watcher holds the lease, nobody is working the queue."     # every watcher may be a standby
     assert [p["summary"] for p in _CapturingWebhook.posted] == [
-        "soc-copilot standby is unhealthy: 2 intervals in a row it could not have taken over from the "
-        f"active watcher. {failed} Still trying; will exit for a supervisor restart if this persists.",
+        f"soc-copilot standby is unhealthy: 2 intervals in a row it could not have taken over. {failed} "
+        f"{nobody} Still trying; will exit for a supervisor restart if this persists.",
         "soc-copilot standby is exiting after 4 intervals in a row in which it could not have taken "
-        f"over, so a supervisor can restart it. {failed}",
+        f"over, so a supervisor can restart it. {failed} {nobody}",
     ]
     said = [(r.levelname, r.getMessage()) for r in caplog.records if "paged webhook" not in r.getMessage()]
     assert said == [

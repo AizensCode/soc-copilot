@@ -1,10 +1,12 @@
 """The lease that lets several watchers share one alert queue.
 
 Two `--watch` instances polling one alerts index both pick up the same
-open alert. Both pay for the model call, both push a results row, and
-both offer the alert to the case and notify policies, so one alert can
-open two TheHive alerts and send two pages. Nothing in the queue itself
-hands an alert to just one of them.
+open alert. Both pay for the model call, both push a results row, both
+write the alert's status and both offer it to the case and notify
+policies, so an escalation is paged twice. Only the case is spared,
+because TheHive refuses a second alert with the same `sourceRef`
+(docs/design/autonomy.md). Nothing in the queue itself hands an alert to
+just one of them.
 
 With `--lease`, one watcher at a time works the queue. It holds the
 queue's lease, one small record in Elasticsearch, while the others stand
@@ -25,6 +27,7 @@ import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import NamedTuple
 
 import httpx
@@ -93,6 +96,15 @@ def settings_problem(cfg: Settings, *, interval: int) -> str | None:
     # resume window when it gets back to the interrupted alert. With
     # resuming off there is no window to miss.
     window = cfg.RESUME_WINDOW_MINUTES * 60
+    if window > 0 and 2 * MIN_TTL_SECONDS >= window:
+        # No TTL the floor allows fits, so asking for a shorter one would
+        # only send the operator to the floor's refusal.
+        return (
+            f"RESUME_WINDOW_MINUTES must be 0 or at least "
+            f"{2 * MIN_TTL_SECONDS // 60 + 1}, because LEASE_TTL_SECONDS has "
+            f"to be under half of the window and at least {MIN_TTL_SECONDS}, "
+            f"got {cfg.RESUME_WINDOW_MINUTES}"
+        )
     if window > 0 and 2 * ttl >= window:
         return (
             f"LEASE_TTL_SECONDS must be under {window // 2} (half of "
@@ -187,8 +199,13 @@ def lease_id(alerts_index: str) -> str:
 def http_client() -> httpx.Client:
     """A client for all of one watcher's lease requests. It carries the
     timeout itself, because `request_sync` ignores its own when it is handed
-    a client."""
-    return httpx.Client(timeout=_TIMEOUT_SECONDS)
+    a client.
+
+    It keeps no cookies. Leasing needs none, and one that a proxy sets
+    would go back with every later request: one with a character outside
+    ASCII makes each of them fail to build, and the error blames the key."""
+    no_cookies = CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
+    return httpx.Client(timeout=_TIMEOUT_SECONDS, cookies=no_cookies)
 
 
 class LeaseIndex:
@@ -351,9 +368,15 @@ class LeaseIndex:
                 **kwargs,
             )
         except httpx.HTTPStatusError as e:
-            if e.response.status_code in expected:
-                return e.response
-            raise self._refused(e.response) from e
+            answer = e.response
+            if answer.status_code in expected:
+                # A proxy or a web server in front of the cluster answers
+                # 404 as well, and read as "no lease" or "no document" that
+                # would end a live tenure or start a standby's count again.
+                if answer.status_code == 404 and not _elasticsearchs_404(answer):
+                    raise self._not_elasticsearch(answer) from e
+                return answer
+            raise self._refused(answer) from e
         except (httpx.InvalidURL, httpx.UnsupportedProtocol) as e:
             # Ahead of the general case, because the second of these is an
             # HTTPError too and waiting does not repair a URL.
@@ -362,7 +385,15 @@ class LeaseIndex:
                 brief="unusable ELASTIC_URL",
                 outage=False,
             ) from e
-        except (httpx.LocalProtocolError, UnicodeEncodeError):
+        except (httpx.LocalProtocolError, UnicodeError) as e:
+            if isinstance(e, UnicodeError) and _host_refused(e):
+                raise self._error(
+                    f"Python will not look up the host in ELASTIC_URL ({e}), "
+                    f"so nothing was sent. Is a part of the name empty, as "
+                    f"with two dots in a row, or over 63 characters?",
+                    brief="unusable ELASTIC_URL",
+                    outage=False,
+                ) from e
             # The request never went out, so this says nothing about the
             # cluster, and waiting does not repair a key either. The key goes
             # into the only free-form header we send, and a newline at its end
@@ -404,13 +435,16 @@ class LeaseIndex:
         if not isinstance(body, dict) or not all(
             isinstance(body.get(name), int) for name in numbers
         ):
-            raise self._error(
-                f"the answer to {_asked(answer)} is not Elasticsearch's. "
-                f"Is ELASTIC_URL right? It starts: {answer.text[:200]}",
-                brief="not an Elasticsearch answer",
-                outage=False,
-            )
+            raise self._not_elasticsearch(answer)
         return body
+
+    def _not_elasticsearch(self, answer: httpx.Response) -> LeaseError:
+        return self._error(
+            f"the answer to {_asked(answer)} is not Elasticsearch's. "
+            f"Is ELASTIC_URL right? It starts: {answer.text[:200]}",
+            brief="not an Elasticsearch answer",
+            outage=False,
+        )
 
     def _document(self, answer: httpx.Response) -> tuple[Version, dict]:
         """The version an answer gives for its document, and its body."""
@@ -434,6 +468,30 @@ class LeaseIndex:
 
 def _asked(answer: httpx.Response) -> str:
     return f"{answer.request.method} {answer.request.url.path}"
+
+
+def _host_refused(error: UnicodeError) -> bool:
+    """Whether Python refused the host name, as it does one with an empty
+    or overlong label before it asks any resolver. Its idna codec says so
+    in a plain UnicodeError or in a UnicodeEncodeError, depending on the
+    version. A key or a setting fails in a UnicodeEncodeError of another
+    codec."""
+    if isinstance(error, UnicodeEncodeError):
+        return error.encoding == "idna"
+    return "idna" in str(error)
+
+
+def _elasticsearchs_404(answer: httpx.Response) -> bool:
+    """Whether a 404 is Elasticsearch's own. Its 404s on the lease's
+    requests are JSON objects: `found: false` for a missing document, and
+    an error object for a missing index."""
+    try:
+        body = answer.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and (
+        body.get("found") is False or isinstance(body.get("error"), dict)
+    )
 
 
 # --- holding the lease ------------------------------------------------------
@@ -516,11 +574,11 @@ class LeaseManager:
     and a blocked loop cannot hear a stop signal.
 
     `create` and `take_over` begin the tenure before they let the lock go,
-    and `end_tenure` looks for a tenure only once it has the lock. So a lease
-    won while Ctrl+C was landing is released, as long as its worker had the
-    lock before the release did, although the task that asked for it is
-    gone. One whose worker reached the lock later still wins, and that lease
-    lapses a TTL after it was written, as after a crash.
+    and `end_tenure` decides what to release only once it has the lock. So
+    a lease won while Ctrl+C was landing is released, as long as its worker
+    had the lock before the release did, although the task that asked for
+    it is gone. One whose worker reached the lock later still wins, and
+    that lease lapses a TTL after it was written, as after a crash.
 
     `say` is the shell's logger, because a library module has no voice of its
     own (soc_copilot/logsetup.py). `clock` is a monotonic one, because a wall
@@ -805,6 +863,9 @@ class LeaseManager:
             silent = self.clock() - tenure.progress
             if not tenure.given_up and silent >= self.stall:
                 tenure.given_up = True
+                # A release that fails is news of its own, even right after
+                # a renewal's failure was said.
+                tenure.warned_at = None
                 self.say(
                     logging.ERROR,
                     f"The watch loop has made no progress for {silent:.0f}s "

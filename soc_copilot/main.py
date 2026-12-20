@@ -1774,15 +1774,18 @@ async def _act_on_watch_health(
     are all crashed and its streak is always systemic: it needs no stuck
     page. A failed lease request or a standby's failed step names no
     alert, so the pages that promise or announce an exit say what
-    failed."""
+    failed. They also say what a standby cannot tell: whether anybody
+    works the queue. In an outage that outlasts the active watcher's
+    exit, or at a start into one, every watcher is a standby."""
     failed = _what_failed(causes)
     if action == "page":
         if standby:
             await _page_watch_health(
                 f"soc-copilot standby is unhealthy: {sick_cycles} intervals "
-                f"in a row it could not have taken over from the active "
-                f"watcher.{failed} Still trying; will exit for a supervisor "
-                f"restart if this persists."
+                f"in a row it could not have taken over.{failed} If no "
+                f"watcher holds the lease, nobody is working the queue. "
+                f"Still trying; will exit for a supervisor restart if this "
+                f"persists."
             )
         elif systemic:
             await _page_watch_health(
@@ -1805,7 +1808,8 @@ async def _act_on_watch_health(
             await _page_watch_health(
                 f"soc-copilot standby is exiting after {sick_cycles} "
                 f"intervals in a row in which it could not have taken "
-                f"over, so a supervisor can restart it.{failed}"
+                f"over, so a supervisor can restart it.{failed} If no "
+                f"watcher holds the lease, nobody is working the queue."
             )
             log.error(
                 "Standby exiting: %d intervals in a row it could not have "
@@ -2234,8 +2238,8 @@ async def _take_turns(
     finally:
         # Ends a tenure that check began and _hold_tenure never got to
         # run. A lease still being won when a Ctrl+C lands, or one written
-        # with both its answers lost and a stop before the next read, may
-        # escape it and lapse a TTL later, as after a crash.
+        # with both its answers lost and a stop before or during the next
+        # read, may escape it and lapse a TTL later, as after a crash.
         await lease.end_tenure("error")
 
 

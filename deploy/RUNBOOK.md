@@ -54,8 +54,9 @@ failed alert on the first cycle after a crash-restart.
 With `--lease` the key also needs `read`, `write` and
 `view_index_metadata` on the lease index, plus `create_index` unless an
 admin creates that index once beforehand: Elasticsearch's `write` covers
-documents and does not allow creating an index. The watcher tries all of
-it at startup, and a key that falls short exits 1, naming the index and
+documents and does not allow creating an index. At startup the watcher
+tries all of it that the start needs, `create_index` only when the index
+is missing, and a key that falls short exits 1, naming the index and
 these privileges.
 
 Nothing else. No temp files, no log files on disk — the process's
@@ -374,7 +375,9 @@ should share memory.
   which comes between alerts. A standby takes the lease over within
   about ten seconds of the release. When the cluster is down at that
   moment the release cannot land, and the lease lapses a TTL after its
-  last renewal instead.
+  last renewal instead. A watcher restarted at once after an exit 2
+  leaves that release to the standbys for 20 seconds before it takes
+  it back itself.
 - **A hang.** Once the active watcher's loop has made no progress for
   `LEASE_STALL_SECONDS` (an hour by default), it logs an ERROR, `The
   watch loop has made no progress for ...`, and releases the lease. A
@@ -408,8 +411,11 @@ match on every watcher, while the holders differ.
 
 To force a handover, stop the active watcher: `systemctl stop` its unit,
 or `docker compose stop` its service, naming only that one. It drains,
-releases the lease, and a standby takes over within seconds. Start it
-again and it comes back as a standby.
+releases the lease, and a standby takes over within seconds. Wait for
+the standby's `Took the lease on ...` line, then start the old one
+again, and it comes back as a standby. Do not use `systemctl restart` or
+`docker compose restart` for this: the restarted watcher can take its
+own `stop` release straight back before any standby has read it.
 
 Stop **every** watcher before you touch the lease document or the lease
 index, and never edit or delete either to force a handover. Deleting the
@@ -429,8 +435,12 @@ Stop the active watcher. A sick active watcher keeps the lease: one
 whose cycles keep running and complete no work (the model key on its
 host expired, say) pages after three cycles and hands over only when it
 exits after thirty, and a streak confined to one failing alert never
-exits at all. Stopping it hands the queue to the standby within
-seconds, and its own problem can be fixed while it is out of the way.
+exits at all. When it does exit and a supervisor restarts it at once,
+the restarted watcher does not take the queue back: it logs `Standing
+by: this instance, <id>, released the lease on <alerts index>
+(watchdog), ...` and leaves the release to the standby for 20 seconds.
+Stopping it hands the queue to the standby within seconds, and its own
+problem can be fixed while it is out of the way.
 If the page names one alert that fails cycle after cycle, acknowledge
 or fix that alert in Elastic instead: a standby would fail on it too.
 
@@ -450,8 +460,9 @@ the same way, because a watcher syncs as soon as it takes the lease.
 - **A second results row.** A watcher that loses the lease between an
   alert's two writes, after pushing the result and before writing the
   status (killed, cut off, or refused for a full TTL), leaves the alert
-  open, and the watcher that takes over investigates it again and pushes
-  a second row.
+  open, and a different watcher that takes over investigates it again
+  and pushes a second row. A restart under the same instance id resumes
+  the run instead, and pushes nothing twice.
 - **An alert without its case and page.** An active watcher killed right
   after writing the status leaves the alert acknowledged or closed and
   never opens its case or sends its page. Only open alerts are fetched,
@@ -576,21 +587,26 @@ alerts keeps the wording above.
 reports once per poll interval, and an interval is sick when no read of
 the lease worked in it or a step it tried failed. After three sick
 intervals in a row it pages `🤒 soc-copilot standby is unhealthy: N
-intervals in a row it could not have taken over from the active
-watcher. What failed: ... Still trying; ...`, and after thirty it pages
-`🤒 soc-copilot standby is exiting ...` and exits 2. That exit page,
-the `Standby exiting: ...` line and its heartbeat, `HEALTH: standby sick
-streak at N consecutive interval(s), pages at 3, exits at 30.`, end with
-the `What failed:` sentence, and its recovery says `HEALTH: recovered:
+intervals in a row it could not have taken over. What failed: ... If no
+watcher holds the lease, nobody is working the queue. Still trying;
+...`, and after thirty it pages `🤒 soc-copilot standby is exiting ...`,
+with the same two sentences, and exits 2. The `Standby exiting: ...`
+line and its heartbeat, `HEALTH: standby sick streak at N consecutive
+interval(s), pages at 3, exits at 30.`, end with the `What failed:`
+sentence, and its recovery says `HEALTH: recovered:
 this standby can take over again after N sick interval(s).` The steps
 the sentence can name are reading the lease, checking the lease index,
 creating the lease and taking it over, each with the lease index's
 name, and marking interrupted runs lost in the local ledger. Each comes
 with a short reason in parentheses, such as `no answer` or `HTTP 403`,
 and the first time a step fails the log has its whole error in a
-WARNING beginning `While standing by, ...`. A sick standby says nothing
-about the queue, which an active watcher on another host may be working
-well: it says that this standby could not take over.
+WARNING beginning `While standing by, ...`. A sick standby cannot tell
+whether the queue is worked, because an active watcher on another host
+may be working it well. But every watcher starts as a standby, and so
+does one restarted into an outage. So when no watcher holds the lease,
+after the active watcher's exit in an outage that outlasts it, at a
+start into an outage, or with a lone watcher, these standby pages are
+the outage pages, and nobody is working the queue, as they say.
 
 **A standby that took over after a hang** pages `🤒 soc-copilot: <new
 holder> took the alert queue over from <old holder>, whose watch loop
@@ -711,7 +727,11 @@ about five minutes with the default TTL, on top of the unit's own
 above, if the run is still inside `RESUME_WINDOW_MINUTES`, and the
 window rule under [The lease settings](#the-lease-settings) makes room
 for this wait. After a clean stop it finds the lease released under its
-own instance id and takes it back at once.
+own instance id and takes it back at once. After an exit 2 from the
+watchdog or a dead renewer, or anything else that releases with
+`error`, it logs `Standing by: this instance, <id>, released the lease
+on ...` and waits 20 seconds first, which is there to let a standby go
+before the watcher that was sick.
 
 Upgrades
 are: stop, pull/rebuild, start; there are no migrations — the history

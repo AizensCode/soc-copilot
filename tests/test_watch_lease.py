@@ -904,6 +904,21 @@ async def test_a_clean_stop_hands_over_within_ten_seconds(tmp_path, monkeypatch)
     assert [w["released_reason"] for w in desk.fake.writes("host-a") if w["released"]] == ["stop"]
 
 
+async def test_a_sick_watcher_restarted_at_once_leaves_the_queue_to_the_standby(tmp_path, monkeypatch):
+    """Its watchdog exit releases the lease, and that is how the queue reaches a healthy standby.
+    The supervisor restarts it two seconds later under the same instance id, as sick as before."""
+    desk = _Desk(monkeypatch, tmp_path, "A1")
+    a, b = desk.watcher("host-a"), desk.watcher("host-b", start=5)
+    again = desk.watcher("host-a", start=1742)          # host-a's thirtieth sick cycle exits at 2740
+    for sick in (a, again):
+        sick.source.fetch_alert_hits = _raise(RuntimeError("the model key on host-a expired"))
+    a.ends = 2
+    await desk.run(lambda: desk.time.sleep(1900))
+    assert b.copilot.investigated == ["A1"] and b.began == [2745]       # at its first read after the exit
+    assert desk.rows() == ["A1"] and desk.statuses() == ["d1"]
+    assert again.copilot.investigated == [] and desk.fake.lease()["holder"] == "host-b"
+
+
 async def test_a_restart_under_its_own_name_finishes_its_interrupted_run(tmp_path, monkeypatch):
     desk = _Desk(monkeypatch, tmp_path, "A1")
     a, again = desk.watcher("host-a", takes=100), desk.watcher("host-a", start=60)

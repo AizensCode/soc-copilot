@@ -916,8 +916,10 @@ class ElasticBackend:
       automation in shared mode — the safe direction for that number,
       and stated in docs/design/memory.md rather than quietly corrected.
     - `watch_progress` (local) is one loop's cursor through its own
-      cycle. Sharing it would let one instance resume — and re-push, and
-      re-acknowledge — an alert another instance is working right now.
+      cycle: its claims (`started`), completions (`completed`) and, with
+      a lease, the claims it gave up (`lost`). Sharing it would let one
+      instance resume — and re-push, and re-acknowledge — an alert
+      another instance is working right now.
       Deciding which watcher works the queue is the lease's job now
       (soc_copilot/lease.py), and this ledger stays local all the same:
       a resume finishes only a run this instance interrupted, from a

@@ -5,7 +5,10 @@ or every poll interval if that is shorter, and takes it when there is
 none, when its holder released it, or when the same version and token
 have stood unrenewed for a full TTL. Only the standby's own monotonic
 clock judges that, because the clocks of two machines need not agree,
-and time in which its reads failed does not count (see `Expiry`).
+and time in which its reads failed does not count (see `Expiry`). A
+lease that this instance released on a watchdog exit or an error is left
+alone for twice READ_SECONDS first, so that a restart does not hand the
+queue straight back to the watcher that was sick (see `_LEAVE_SECONDS`).
 
 A watcher's progress ledger is its own, and it may hold interrupted runs:
 alerts whose latest entry is "started". While this watcher stood by,
@@ -40,6 +43,16 @@ from .watchdog import CycleReport
 # A released lease is taken over within this long, so stopping the active
 # watcher hands the queue over in seconds, and a read is one small GET.
 READ_SECONDS = 10.0
+
+# How long a standby leaves alone a lease that this instance released on a
+# watchdog exit or an error, by its own clock and outages excluded. That
+# release is how a sick active watcher hands the queue over, and a
+# supervisor may restart the process at once under the same instance id,
+# as docker compose's `restart: unless-stopped` does. Taken back at the
+# restart's first read, the queue would go back to the watcher that was
+# sick, ahead of a healthy standby reading every READ_SECONDS. Twice that
+# long lets the standby go first.
+_LEAVE_SECONDS = 2 * READ_SECONDS
 
 
 def mark_interrupted_lost(history: AlertHistoryStore) -> int:
@@ -255,6 +268,17 @@ class Standby:
         if not seen.released and unrenewed < lease.ttl:
             self._standing_by(seen)
             return None
+        if (
+            seen.released
+            and seen.holder == lease.holder
+            and seen.reason in ("watchdog", "error")
+            and unrenewed < _LEAVE_SECONDS
+        ):
+            # A process of this instance let the lease go on its way out,
+            # and this one is most likely its restart (see _LEAVE_SECONDS).
+            # A release for a stop or a stall is taken at once as before.
+            self._standing_by(seen)
+            return None
         return await self._take_over(seen, unrenewed)
 
     def report(self) -> CycleReport:
@@ -367,9 +391,10 @@ class Standby:
         return True
 
     def _standing_by(self, seen: LeaseDoc) -> None:
-        """Say whom this standby waits for: once, and again only when the
-        holder or the token changes. A renewal changes only the version, so
-        a holder that keeps renewing is named once."""
+        """Say whom this standby waits for, or which release of its own
+        instance it leaves alone: once, and again only when the holder or
+        the token changes. A renewal changes only the version, so a holder
+        that keeps renewing is named once."""
         said = (seen.holder, seen.token)
         if said == self._said:
             return
@@ -379,6 +404,14 @@ class Standby:
             line = (
                 f"Standing by: nobody can tell who holds the lease on "
                 f"{alerts}, because its document does not read as a lease."
+            )
+        elif seen.released:
+            # Only a release this standby leaves alone gets here (see check).
+            line = (
+                f"Standing by: this instance, {seen.holder}, released the "
+                f"lease on {alerts} ({seen.reason}), so this standby leaves "
+                f"it to another watcher for {_LEAVE_SECONDS:.0f}s before "
+                f"it takes it back."
             )
         else:
             line = (

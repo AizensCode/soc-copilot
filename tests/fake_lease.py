@@ -89,8 +89,9 @@ class FakeLeaseIndex:
         for store in (self.mappings, self._docs, self._seq):
             store.pop(self.NAME, None)
 
-    def fail(self, status, *, writes_only=False, who=None, after=0, times=None) -> None:
-        self._failures.append(dict(status=status, writes_only=writes_only, who=who, after=after, times=times))
+    def fail(self, status, *, writes_only=False, who=None, after=0, times=None, foreign=False) -> None:
+        """Answer with `status` instead. `foreign` answers with a web page, as a proxy in front of the cluster would."""
+        self._failures.append(dict(status=status, writes_only=writes_only, who=who, after=after, times=times, foreign=foreign))
 
     def cut(self, who: str | None = None) -> None:
         self._cut.add(who)
@@ -141,6 +142,8 @@ class FakeLeaseIndex:
                     if f["times"] <= 0:
                         continue
                     f["times"] -= 1
+                if f["foreign"]:
+                    return httpx.Response(f["status"], text="<html><body>Not Found</body></html>")
                 return _error(f["status"], "injected", f"injected {f['status']}")
             answer = self._answer(who, request, body)
             if write and self._lost_answers > 0:

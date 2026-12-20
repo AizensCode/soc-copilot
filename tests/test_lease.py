@@ -67,6 +67,17 @@ def test_settings_right_at_the_limits_are_accepted(over, interval):
     assert settings_problem(_cfg(**over), interval=interval) is None
 
 
+@pytest.mark.parametrize("minutes, asked", [
+    (1, "RESUME_WINDOW_MINUTES must be 0 or at least 6"),
+    (5, "RESUME_WINDOW_MINUTES must be 0 or at least 6"),
+    (6, "LEASE_TTL_SECONDS must be under 180"),
+])
+def test_a_resume_window_no_ttl_fits_asks_for_another_window(minutes, asked):
+    """A TTL under half of a window of five minutes or less is one the floor of 150 refuses."""
+    problem = settings_problem(_cfg(RESUME_WINDOW_MINUTES=minutes), interval=60)
+    assert asked in problem and "\n" not in problem
+
+
 # --- the stand-in, and the requests ------------------------------------------
 
 NAME = FakeLeaseIndex.NAME
@@ -218,6 +229,24 @@ def test_a_url_httpx_cannot_use_is_not_an_outage(url):
     assert "ELASTIC_URL" in str(caught.value)
 
 
+@pytest.mark.parametrize("refusal", [
+    UnicodeError("encoding with 'idna' codec failed (UnicodeError: label empty or too long)"),
+    UnicodeEncodeError("idna", "es..test", 3, 4, "label empty or too long"),
+], ids=["UnicodeError", "UnicodeEncodeError"])
+def test_a_host_python_will_not_look_up_is_not_an_outage(refusal):
+    """Python refuses a host name with an empty label, such as es..test, before it asks any
+    resolver. Its idna codec says so in a plain UnicodeError or a UnicodeEncodeError, depending
+    on the version, and neither may pass for a key with a stray character in it."""
+    def refuse(request):
+        raise refusal
+
+    client = httpx.Client(transport=httpx.MockTransport(refuse))
+    with pytest.raises(LeaseError) as caught:
+        LeaseIndex("http://es..test:9200", "key", NAME, client=client).read("x")
+    assert (caught.value.brief, caught.value.outage) == ("unusable ELASTIC_URL", False)
+    assert "ELASTIC_URL" in str(caught.value) and "ELASTIC_API_KEY" not in str(caught.value)
+
+
 @pytest.mark.parametrize("answer", [
     {"text": "<html>log in</html>"}, {"json": {"found": True}}, {"json": [1]},
 ])
@@ -230,12 +259,39 @@ def test_a_200_that_is_not_elasticsearch_is_a_lease_error(answer):
         assert caught.value.outage is False
 
 
+def test_a_404_that_is_not_elasticsearch_is_a_lease_error():
+    """Elasticsearch's own 404s are JSON objects: `found: false` for a missing document, and an
+    error for a missing index. A proxy's 404 page is neither, and must not read as no lease."""
+    fake = FakeLeaseIndex(auto_create=False)
+    index = _index(fake)
+    assert index.read("x") is None                      # no index yet
+    assert index.create("x", BODY) is None              # and none may be created by the write
+    index.ensure()
+    assert index.read("x") is None                      # no document
+    fake.fail(404, foreign=True)
+    for call in (index.ensure, lambda: index.read("x"), lambda: index.create("x", BODY),
+                 lambda: index.replace("x", BODY, Version(0, 1))):
+        with pytest.raises(LeaseError) as caught:
+            call()
+        assert (caught.value.brief, caught.value.outage) == ("not an Elasticsearch answer", False)
+        assert "ELASTIC_URL" in str(caught.value) and "Not Found" in str(caught.value)
+
+
 def test_every_request_is_retried_once_and_has_twenty_seconds():
     fake = FakeLeaseIndex()
     fake.fail(503, times=1)
     assert _index(fake).read("x") is None
     assert len(fake.requests) == 2
     assert http_client().timeout == httpx.Timeout(20.0)
+
+
+def test_the_lease_client_keeps_no_cookies():
+    """A cookie a proxy sets would go back with every later request, and one with a character
+    outside ASCII makes each of them fail to build, with an error that blames the key."""
+    client = http_client()
+    asked = httpx.Request("GET", f"{URL}/{NAME}/_doc/x")
+    client.cookies.extract_cookies(httpx.Response(200, headers={"Set-Cookie": "proxy=1; Path=/"}, request=asked))
+    assert len(client.cookies) == 0
 
 
 def test_the_probe_writes_reads_and_renews():
@@ -412,6 +468,18 @@ async def test_a_deleted_lease_is_lost_and_its_auto_created_index_still_works():
     await b.hold_check()
 
 
+async def test_a_404_that_is_not_elasticsearch_never_costs_the_lease():
+    """Read as a deleted lease, a proxy's 404 page would end a live tenure."""
+    fake, _, a, _ = _pair()
+    a.create()
+    fake.fail(404, foreign=True)
+    with pytest.raises(LeaseError) as caught:
+        await a.hold_check()
+    assert caught.value.brief == "not an Elasticsearch answer" and a.held
+    fake.heal()
+    await a.hold_check()
+
+
 async def test_a_release_keeps_the_holder_and_says_why():
     fake, _, a, _ = _pair()
     a.create()
@@ -581,6 +649,21 @@ def test_a_failed_renewal_is_retried_soon_and_warns_once_per_ttl(caplog):
     fake.fail(503)
     a.renewer_pass(a.tenure)
     assert len(_levels(caplog, "WARNING")) == 3         # a new outage is news again
+
+
+def test_the_first_failed_stall_release_is_said_even_right_after_a_renewal_warned(caplog):
+    """Otherwise the ERROR's "for a standby to take over" can stand alone for a TTL while the
+    release keeps failing, with no line to say that no standby can take over yet."""
+    fake, clock = FakeLeaseIndex(), Clock()
+    a = manager(fake, clock=clock, ttl=150, stall=300)
+    a.create()
+    fake.fail(503, writes_only=True)
+    clock.advance(290)
+    assert a.renewer_pass(a.tenure) == 5                # a renewal fails, and says so
+    clock.advance(10)
+    assert a.renewer_pass(a.tenure) == 5                # the loop has stalled, and the release fails
+    [renewal, release] = _levels(caplog, "WARNING")
+    assert "Could not renew the lease" in renewal and "Could not release the lease" in release
 
 
 def test_it_wakes_the_moment_the_stall_limit_is_due():
