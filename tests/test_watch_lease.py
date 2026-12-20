@@ -669,3 +669,281 @@ async def test_bad_lease_settings_exit_before_anything_is_built(monkeypatch, cap
         await shell
     assert caught.value.code == 1
     assert len(_levels(caplog, "ERROR")) == 1 and names in _levels(caplog, "ERROR")[0]
+
+
+# --- two watchers on one clock -----------------------------------------------
+
+
+class _Desk:
+    """One queue, one lease index and one clock, shared by every watcher."""
+
+    def __init__(self, monkeypatch, tmp_path, *alert_ids):
+        _configure_webhook(monkeypatch)
+        self.time, self.fake, self.folder = VirtualTime(), FakeLeaseIndex(), tmp_path
+        self.hits = [(f"d{a[1:]}", _alert(a, ip=f"9.9.9.{a[1:]}")) for a in alert_ids]
+        self.status, self.handed_on, self._watchers = {}, [], []
+
+        async def case(alert, *a, **k):
+            self.handed_on.append(("case", alert.alert_id))
+
+        async def page(alert, *a, **k):
+            self.handed_on.append(("page", alert.alert_id))
+
+        monkeypatch.setattr(main, "_sleep_or_stop", self.time.sleep_or_stop)
+        monkeypatch.setattr(main, "_maybe_open_case", case)
+        monkeypatch.setattr(main, "_maybe_notify", page)
+
+    def watcher(self, who, *, start=0, takes=0, inv=_closing_inv):
+        self._watchers.append(_Watcher(self, f"{who} #{len(self._watchers)}", who, start, takes, inv))
+        return self._watchers[-1]
+
+    async def run(self, script):
+        """Run the script beside every watcher; its end is the operator stopping them all."""
+        async def scripted():
+            await script()
+            for w in self._watchers:
+                w.stop.set()
+
+        loops = {"script": scripted()}
+        for w in self._watchers:
+            loops[w.name], loops[f"{w.name} renewer"] = w.run(), w.renew()
+        self.ends = await self.time.run(**loops)
+        assert [e for e in self.ends.values() if isinstance(e, Exception)] == []
+
+    async def kill(self, watcher):
+        """The process is gone: nothing it tries on its way out reaches the cluster."""
+        self.fake.cut(watcher.who)
+        await self.time.kill(watcher.name)
+        self.fake.heal()
+
+    def pages(self):
+        return [p["text"] for p in _CapturingWebhook.posted]
+
+    def rows(self):
+        return sorted(c[1] for w in self._watchers for c in w.source.calls if c[0] == "push")
+
+    def statuses(self):
+        return sorted(c[1] for w in self._watchers for c in w.source.calls if c[0] == "status")
+
+
+class _Watcher:
+    """One process: its own ledger folder, lease manager, stop event and seen set."""
+
+    def __init__(self, desk, name, who, start, takes, inv):
+        self.desk, self.name, self.who, self.start, self.takes = desk, name, who, start, takes
+        self.copilot = _Copilot(desk.folder / who, {a.alert_id: inv(a.alert_id) for _, a in desk.hits})
+        self.copilot.history.writer, self.copilot.during = who, self._think
+        self.source = _FakeSource(desk.hits)
+        self.source.status = desk.status
+        self.lease = manager(desk.fake, who, clock=desk.time)
+        self.stop, self.seen, self.over, self.began = asyncio.Event(), set(), False, []
+
+    async def _think(self, alert):
+        self.began.append(self.desk.time())
+        await self.desk.time.sleep(self.takes)
+
+    async def run(self):
+        def work(dog):
+            return main._work_queue(self.copilot, self.source, self.seen, dog, _cycle_args(), self.stop, lease=self.lease)
+
+        try:
+            await self.desk.time.sleep(self.start)
+            await main._take_turns(self.lease, self.copilot.history, work, self.stop, 60)
+        finally:
+            self.over = True
+
+    async def renew(self):
+        """The renewer's passes on the shared clock; its real thread only waits for the tenure's end."""
+        while not self.over:
+            tenure = self.lease.tenure
+            seconds = None if tenure is None else self.lease.renewer_pass(tenure)
+            await self.desk.time.sleep(5 if seconds is None else seconds)
+
+
+async def test_a_loop_killed_as_it_falls_asleep_does_not_stop_the_clock():
+    """The shared clock itself: the dead loop's wake-up must not count as somebody awake."""
+    time = VirtualTime()
+
+    async def victim():
+        await time.sleep(1)
+        await time.sleep(50)
+
+    async def script():
+        await time.sleep(10)
+        await time.kill("victim")
+        await time.sleep(100)
+
+    await time.run(victim=victim(), script=script())
+    assert time() == 1110
+
+
+async def test_one_watcher_works_the_queue_and_the_other_stays_idle(tmp_path, monkeypatch):
+    desk = _Desk(monkeypatch, tmp_path, "A1", "A2")
+    a, b = desk.watcher("host-a", takes=30, inv=_escalating_inv), desk.watcher("host-b", inv=_escalating_inv)
+    await desk.run(lambda: desk.time.sleep(900))
+    assert sorted(a.copilot.investigated) == desk.rows() == ["A1", "A2"] and desk.statuses() == ["d1", "d2"]
+    assert sorted(desk.handed_on) == [("case", "A1"), ("case", "A2"), ("page", "A1"), ("page", "A2")]
+    assert b.source.calls == [] and b.copilot.investigated == [] and desk.fake.writes("host-b") == []
+
+
+async def test_a_crash_hands_the_alert_over_after_a_ttl(tmp_path, monkeypatch):
+    desk = _Desk(monkeypatch, tmp_path, "A1")
+    a, b = desk.watcher("host-a", takes=500), desk.watcher("host-b")
+    b.copilot.history.record_watch_progress("A9", "d9", "started", attempt_id="old")
+    at_its_first_write = []
+
+    async def script():
+        await desk.time.sleep(150)                      # host-a last renewed 100 s in
+        desk.fake.before("PUT", lambda: at_its_first_write.append(b.copilot.history.watch_progress("A9")["phase"]))
+        await desk.kill(a)
+        await desk.time.sleep(600)
+
+    await desk.run(script)
+    assert at_its_first_write == ["lost"]
+    assert a.source.calls == [("fetch", "open")] and b.copilot.investigated == ["A1"]
+    assert desk.rows() == ["A1"] and desk.statuses() == ["d1"]
+    assert 300 <= b.began[0] - 1100 <= 310
+
+
+async def test_a_clean_stop_hands_over_within_ten_seconds(tmp_path, monkeypatch):
+    desk = _Desk(monkeypatch, tmp_path, "A1", "A2")
+    a, b = desk.watcher("host-a", takes=30), desk.watcher("host-b")
+
+    async def script():
+        await desk.time.sleep(15)
+        a.stop.set()                                    # halfway through its first alert
+        await desk.time.sleep(300)
+
+    await desk.run(script)
+    assert len(a.copilot.investigated) == len(b.copilot.investigated) == 1
+    assert desk.rows() == ["A1", "A2"] and 1030 <= b.began[0] <= 1040 and desk.pages() == []
+
+
+async def test_a_restart_under_its_own_name_finishes_its_interrupted_run(tmp_path, monkeypatch):
+    desk = _Desk(monkeypatch, tmp_path, "A1")
+    a, again = desk.watcher("host-a", takes=100), desk.watcher("host-a", start=60)
+
+    async def script():
+        await desk.time.sleep(50)                       # the verdict is recorded, nothing is delivered
+        await desk.kill(a)
+        await desk.time.sleep(500)
+
+    await desk.run(script)
+    assert again.copilot.investigated == [] and desk.rows() == ["A1"] and desk.status == {"d1": "closed"}
+    assert again.copilot.history.watch_progress("A1")["phase"] == "completed"
+
+
+async def test_a_reopened_alert_gets_a_fresh_look_after_there_and_back(tmp_path, monkeypatch):
+    desk = _Desk(monkeypatch, tmp_path, "A1")
+    a, b = desk.watcher("host-a", takes=100), desk.watcher("host-b")
+    again = desk.watcher("host-a", start=700)
+
+    async def script():
+        await desk.time.sleep(50)
+        await desk.kill(a)                              # its record has an attempt id and no delivery
+        await desk.time.sleep(600)                      # host-b takes over and completes the alert
+        desk.status.pop("d1")                           # an analyst re-opens it
+        await desk.time.sleep(100)
+        b.stop.set()
+        await desk.time.sleep(300)
+
+    await desk.run(script)
+    assert b.copilot.investigated == ["A1"] and again.copilot.investigated == ["A1"]
+
+
+async def test_dying_right_after_a_takeover_never_revives_a_stale_run(tmp_path, monkeypatch):
+    """The review's sequence: the rule must run before the write."""
+    desk = _Desk(monkeypatch, tmp_path, "A1")
+    a, b = desk.watcher("host-a", takes=100), desk.watcher("host-b")
+    dies, again = desk.watcher("host-a", start=700), desk.watcher("host-a", start=900)
+    take_over = dies.lease.take_over
+
+    def then_die(seen):
+        take_over(seen)
+        desk.fake.cut("host-a")
+        raise SystemExit(9)
+
+    dies.lease.take_over = then_die
+
+    async def script():
+        await desk.time.sleep(50)
+        await desk.kill(a)
+        await desk.time.sleep(600)
+        desk.status.pop("d1")
+        await desk.time.sleep(100)
+        b.stop.set()
+        await desk.time.sleep(100)
+        assert desk.fake.lease()["holder"] == "host-a" and dies.over
+        desk.fake.heal()
+        await desk.time.sleep(500)
+
+    await desk.run(script)
+    assert again.copilot.investigated == ["A1"]
+
+
+async def test_a_hung_loop_hands_over_pages_once_and_delivers_nothing_later(tmp_path, monkeypatch):
+    desk = _Desk(monkeypatch, tmp_path, "A1")
+    a, b = desk.watcher("host-a", takes=5000), desk.watcher("host-b")
+    await desk.run(lambda: desk.time.sleep(6000))
+    assert a.source.calls == [("fetch", "open")] and desk.rows() == ["A1"]
+    assert 4600 <= b.began[0] <= 4610
+    [page] = desk.pages()
+    assert "host-a" in page and "stopped making progress" in page
+
+
+async def test_a_stall_release_that_cannot_land_ends_in_a_lapse_without_a_page(tmp_path, monkeypatch):
+    desk = _Desk(monkeypatch, tmp_path, "A1")
+    a, b = desk.watcher("host-a", takes=9000), desk.watcher("host-b")
+    counts = []
+
+    async def script():
+        await desk.time.sleep(3550)
+        counts.append(len(desk.fake.writes("host-a")))
+        desk.fake.fail(403, writes_only=True, who="host-a")
+        await desk.time.sleep(1000)
+        desk.fake.heal()
+        await desk.time.sleep(5000)
+        counts.append(len(desk.fake.writes("host-a")))
+
+    await desk.run(script)
+    assert counts[0] == counts[1]                       # given up, so never renewed again
+    assert a.source.calls == [("fetch", "open")] and desk.rows() == ["A1"] and desk.pages() == []
+    assert 4800 <= b.began[0] <= 4810                   # 300 s after its last renewal, 3500 s in
+
+
+async def test_a_watcher_cut_off_from_the_cluster_is_replaced_and_stands_by(tmp_path, monkeypatch):
+    desk = _Desk(monkeypatch, tmp_path, "A1", "A2")
+    a, _ = desk.watcher("host-a", takes=90), desk.watcher("host-b", takes=90)
+
+    async def script():
+        await desk.time.sleep(80)
+        desk.fake.cut("host-a")
+        await desk.time.sleep(700)
+        desk.fake.heal()
+        await desk.time.sleep(600)
+
+    await desk.run(script)
+    assert desk.rows() == ["A1", "A2"] and desk.statuses() == ["d1", "d2"]
+    assert not a.lease.held and desk.fake.lease()["holder"] == "host-b"
+    assert [c[0] for c in a.source.calls] == ["fetch"]
+    [page] = desk.pages()
+    assert "completed no work" in page and NAME in page
+
+
+async def test_an_outage_longer_than_a_ttl_moves_the_lease_to_nobody(tmp_path, monkeypatch):
+    desk = _Desk(monkeypatch, tmp_path, "A1", "A2")
+    desk.status["d2"] = "not here yet"
+    a, b = desk.watcher("host-a"), desk.watcher("host-b", start=3)
+
+    async def script():
+        await desk.time.sleep(95)
+        desk.fake.cut()
+        await desk.time.sleep(906)                      # back 1001 s in: host-b reads at 1003, host-a renews at 1005
+        desk.fake.heal()
+        await desk.time.sleep(400)
+        desk.status.pop("d2")                           # a new alert arrives
+        await desk.time.sleep(120)
+
+    await desk.run(script)
+    assert a.copilot.investigated == ["A1", "A2"] and b.copilot.investigated == []
+    assert desk.fake.writes("host-b") == []
