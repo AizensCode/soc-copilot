@@ -1621,12 +1621,27 @@ async def _page_watch_health(text: str) -> None:
         log.error("HEALTH: could not page webhook (%s) — %s", e, text)
 
 
+class WatchdogExit(SystemExit):
+    """The watchdog's exit 2. A SystemExit, so the process still exits 2
+    for a supervisor to restart, but a type of its own, so a lease
+    released on the way out can name the watchdog as the reason."""
+
+
+def _what_failed(causes: tuple[str, ...]) -> str:
+    """The sentence a health line carries to name what failed outside any
+    single alert. Empty without causes, so a streak of failing alerts
+    keeps its old wording."""
+    return f" What failed: {'; '.join(causes)}." if causes else ""
+
+
 async def _act_on_watch_health(
     action: str | None,
     sick_cycles: int,
     *,
     systemic: bool = True,
     stuck_ids: frozenset[str] = frozenset(),
+    causes: tuple[str, ...] = (),
+    standby: bool = False,
 ) -> None:
     """Carry out the watchdog's verdict. Split from the loop shell so the
     page-once and exit-nonzero behaviors are pinned by tests rather than
@@ -1638,13 +1653,29 @@ async def _act_on_watch_health(
     alert) pages and then HOLDS — observe() never returns "exit" for it —
     so promising "will exit for a supervisor restart" there asserts a
     restart that never comes to the one person acting on the page
-    (review catch)."""
+    (review catch).
+
+    A standby has pages of its own. It completes no work, so they speak
+    of taking over instead. It works no alerts, so its sick intervals
+    are all crashed and its streak is always systemic: it needs no stuck
+    page. A failed lease request or a standby's failed step names no
+    alert, so the pages that promise or announce an exit say what
+    failed."""
+    failed = _what_failed(causes)
     if action == "page":
-        if systemic:
+        if standby:
+            await _page_watch_health(
+                f"soc-copilot standby is unhealthy: {sick_cycles} intervals "
+                f"in a row it could not have taken over from the active "
+                f"watcher.{failed} Still trying; will exit for a supervisor "
+                f"restart if this persists."
+            )
+        elif systemic:
             await _page_watch_health(
                 f"soc-copilot watch loop is unhealthy: {sick_cycles} "
                 f"consecutive cycles completed no work. Still retrying; "
                 f"will exit for a supervisor restart if this persists."
+                f"{failed}"
             )
         else:
             ids = ", ".join(sorted(stuck_ids)) or "one alert"
@@ -1656,16 +1687,28 @@ async def _act_on_watch_health(
                 f"if more alerts start failing."
             )
     elif action == "exit":
-        await _page_watch_health(
-            f"soc-copilot watch loop is exiting after {sick_cycles} "
-            f"consecutive failed cycles so a supervisor can restart it."
-        )
-        log.error(
-            "Watch loop exiting: %d consecutive cycles completed no work. "
-            "A supervisor (systemd/docker) should restart the process; "
-            "without one, restart it manually.", sick_cycles,
-        )
-        raise SystemExit(2)
+        if standby:
+            await _page_watch_health(
+                f"soc-copilot standby is exiting after {sick_cycles} "
+                f"intervals in a row in which it could not have taken "
+                f"over, so a supervisor can restart it.{failed}"
+            )
+            log.error(
+                "Standby exiting: %d intervals in a row it could not have "
+                "taken over.%s", sick_cycles, failed,
+            )
+        else:
+            await _page_watch_health(
+                f"soc-copilot watch loop is exiting after {sick_cycles} "
+                f"consecutive failed cycles so a supervisor can restart it."
+                f"{failed}"
+            )
+            log.error(
+                "Watch loop exiting: %d consecutive cycles completed no "
+                "work. A supervisor (systemd/docker) should restart the "
+                "process; without one, restart it manually.", sick_cycles,
+            )
+        raise WatchdogExit(2)
 
 
 async def _run_watch_cycle(
@@ -1721,17 +1764,33 @@ async def _run_watch_cycle(
         # — or raise the watchdog's exit(2) — during an operator stop
         # that is about to exit 0. The watchdog judges full cycles only.
         return
+    await _judge(watchdog, report)
+
+
+async def _judge(
+    watchdog: Watchdog, report: CycleReport, *, standby: bool = False
+) -> None:
+    """Show the watchdog one report, then log and act on its verdict.
+
+    One place for both roles, so a standby (`standby=True`) is judged the
+    same way as the active watcher and only the wording of its lines
+    differs."""
     prev_sick = watchdog.consecutive_sick
     action = watchdog.observe(report)
-    _log_watch_health(watchdog, action, prev_sick)
+    _log_watch_health(watchdog, action, prev_sick, standby=standby)
     await _act_on_watch_health(
         action, watchdog.consecutive_sick,
         systemic=watchdog.systemic, stuck_ids=watchdog.streak_failed_ids,
+        causes=watchdog.streak_causes, standby=standby,
     )
 
 
 def _log_watch_health(
-    watchdog: Watchdog, action: str | None, prev_sick: int
+    watchdog: Watchdog,
+    action: str | None,
+    prev_sick: int,
+    *,
+    standby: bool = False,
 ) -> None:
     """The heartbeat between the thresholds. The page (at 3) and the
     exit (at 30) each announce themselves, but the 26 cycles between
@@ -1743,8 +1802,18 @@ def _log_watch_health(
     down to a supervisor restart — or one poisoned alert that pages and
     holds forever). Recovery is announced at the same WARNING level the
     sickness was, so a level-filtered view that saw the outage start
-    also sees it end."""
+    also sees it end.
+
+    A standby's lines count intervals and speak of taking over, since it
+    completes no work. Its streak is always systemic, so its heartbeat
+    gives the exit threshold instead of a scope, and names what failed."""
     if prev_sick and not watchdog.consecutive_sick:
+        if standby:
+            log.warning(
+                "HEALTH: recovered: this standby can take over again after "
+                "%d sick interval(s).", prev_sick,
+            )
+            return
         log.warning(
             "HEALTH: recovered — work is completing again after %d sick "
             "cycle(s).", prev_sick,
@@ -1752,6 +1821,21 @@ def _log_watch_health(
         return
     if action is not None or not watchdog.consecutive_sick:
         return  # page/exit speak for themselves; healthy needs no pulse
+    # After the threshold, the page already fired (or was attempted and
+    # said so at ERROR) — phrasing it as still ahead would misreport the
+    # outage's own timeline (review catch).
+    page_word = (
+        "paged at" if watchdog.consecutive_sick >= watchdog.page_after
+        else "pages at"
+    )
+    if standby:
+        log.warning(
+            "HEALTH: standby sick streak at %d consecutive interval(s), "
+            "%s %d, exits at %d.%s",
+            watchdog.consecutive_sick, page_word, watchdog.page_after,
+            watchdog.exit_after, _what_failed(watchdog.streak_causes),
+        )
+        return
     if watchdog.systemic:
         scope = (
             f"systemic — exits for a supervisor restart at "
@@ -1763,13 +1847,6 @@ def _log_watch_health(
             f"confined to {ids} — pages then holds; a lone failing alert "
             f"never exits the desk (ack or fix it in Elastic)"
         )
-    # After the threshold, the page already fired (or was attempted and
-    # said so at ERROR) — phrasing it as still ahead would misreport the
-    # outage's own timeline (review catch).
-    page_word = (
-        "paged at" if watchdog.consecutive_sick >= watchdog.page_after
-        else "pages at"
-    )
     log.warning(
         "HEALTH: sick streak at %d consecutive cycle(s), %s %d (%s).",
         watchdog.consecutive_sick, page_word, watchdog.page_after, scope,

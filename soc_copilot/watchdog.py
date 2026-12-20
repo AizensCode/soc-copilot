@@ -91,6 +91,8 @@ class Watchdog:
         self._paged = False
         self._streak_crashed = False
         self._streak_failed_ids: set[str] = set()
+        # A dict, not a set: it keeps the causes in the order first seen.
+        self._streak_causes: dict[str, None] = {}
 
     @property
     def systemic(self) -> bool:
@@ -109,6 +111,14 @@ class Watchdog:
         mutate, the shell's to read."""
         return frozenset(self._streak_failed_ids)
 
+    @property
+    def streak_causes(self) -> tuple[str, ...]:
+        """What failed outside any single alert during the current streak:
+        distinct, in the order first seen, empty when healthy. A failed
+        lease request or a standby's failed step names no alert, so
+        without this the page could not say where to look."""
+        return tuple(self._streak_causes)
+
     def observe(self, report: CycleReport) -> str | None:
         """Record one cycle; return the action it warrants.
 
@@ -123,10 +133,12 @@ class Watchdog:
             self._paged = False
             self._streak_crashed = False
             self._streak_failed_ids = set()
+            self._streak_causes = {}
             return None
         self.consecutive_sick += 1
         self._streak_crashed = self._streak_crashed or report.crashed
         self._streak_failed_ids |= report.failed_ids
+        self._streak_causes |= dict.fromkeys(report.causes)
         if self.consecutive_sick >= self.exit_after and self.systemic:
             return "exit"
         if self.consecutive_sick >= self.page_after and not self._paged:
