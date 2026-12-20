@@ -438,12 +438,27 @@ def _asked(answer: httpx.Response) -> str:
 
 # --- holding the lease ------------------------------------------------------
 
+# How long the renewer waits before it tries again after a pass that failed:
+# the few seconds MIN_TTL_SECONDS allows between a failed renewal and the next.
+RETRY_SECONDS = 5.0
+
 
 class LeaseLost(RuntimeError):
     """The watcher has no lease to work under any more, so it stands by.
 
     The message is a whole log line. It says who has the lease now or why it
     was let go and, when an alert was in flight, what of it was delivered.
+    """
+
+
+class RenewerDied(RuntimeError):
+    """The renewer of a tenure that is still held is not running.
+
+    It could not start, or something got past the catch-all around its
+    passes. Nothing renews the lease between the loop's checks then, so it
+    could lapse under an alert that is being worked. The watcher releases
+    the lease and exits 2, and its supervisor starts it afresh. The message
+    is a whole log line.
     """
 
 
@@ -471,6 +486,7 @@ class Tenure:
         self.release_tried = False  # ending it tries once, landed or not
         self.released = False  # a release has landed
         self.thread: threading.Thread | None = None  # the renewer
+        self.warned_at: float | None = None  # when the renewer last warned
 
     @property
     def held(self) -> bool:
@@ -608,6 +624,34 @@ class LeaseManager:
         a release that failed."""
         self.tenure = Tenure(seen.version, self.clock(), _now())
 
+    def start_tenure(self) -> None:
+        """Start the renewer of the tenure that has just begun.
+
+        Its thread is a daemon and nobody joins it, so a stop never waits for
+        a renewal that is out. It ends by itself once its tenure has.
+        """
+        tenure = self.tenure
+        self.stamp()
+        thread = threading.Thread(
+            target=self.run_renewer,
+            args=(tenure,),
+            name="lease-renewer",
+            daemon=True,
+        )
+        # Kept before it starts, so that a thread that never ran is found
+        # dead like one that stopped.
+        tenure.thread = thread
+        try:
+            thread.start()
+        except Exception as e:
+            # Not raised: the next hold check finds the thread dead, and that
+            # is where the loop deals with a renewer that is not running.
+            self.say(
+                logging.ERROR,
+                f"Could not start the lease renewer, so the next hold check "
+                f"stops this watcher: {e}",
+            )
+
     def stamp(self) -> None:
         """Note that the loop is getting somewhere. The stall rule counts
         from the last stamp."""
@@ -621,7 +665,24 @@ class LeaseManager:
         Raises `LeaseLost` when there is no lease to work under, and
         `LeaseError` when the renewal could not be confirmed. The lease is
         still held then, but nothing may start on it.
+
+        First of all, it raises `RenewerDied` when the renewer of a tenure
+        that is still held is not running. Looked for after the request, that
+        would hide behind the `LeaseError` of a silent cluster. The fences do
+        not look: each of them renews the lease itself, so the alert in flight
+        may finish.
         """
+        tenure = self.tenure
+        if tenure is not None and tenure.thread is not None:
+            # Alive first and the flags second. A renewer that ends for a good
+            # reason sets its flag before it ends, so one seen stopped has left
+            # its flag where the second read finds it.
+            if not tenure.thread.is_alive() and tenure.held:
+                raise RenewerDied(
+                    f"The lease renewer is not running while this watcher "
+                    f"holds the lease on {self.alerts_index}, so nothing would "
+                    f"keep it renewed."
+                )
         # This counts whatever becomes of the request: a loop that keeps
         # asking through a long outage is not a stalled one.
         self.stamp()
@@ -703,6 +764,101 @@ class LeaseManager:
             # hears nothing.
             self._warn_of_lapse(e)
 
+    # These run on the renewer's thread.
+
+    def run_renewer(self, tenure: Tenure) -> None:
+        """The renewer's thread: a pass whenever the last one said, until the
+        tenure ends or a pass returns None.
+
+        No exception out of a pass ends it, because a renewer that died would
+        leave the lease of a working loop to lapse. One that comes out of a
+        pass is said, and the next pass follows after RETRY_SECONDS.
+        """
+        seconds = self._until_scheduled(tenure, self.clock())
+        while not self._wait(tenure.ended, seconds):
+            try:
+                seconds = self.renewer_pass(tenure)
+            except Exception as e:
+                self.say(
+                    logging.WARNING,
+                    f"A pass of the lease renewer failed, so it tries again "
+                    f"in {RETRY_SECONDS:g}s: {type(e).__name__}: {e}",
+                )
+                seconds = RETRY_SECONDS
+            if seconds is None:
+                return
+
+    def renewer_pass(self, tenure: Tenure) -> float | None:
+        """Renew the lease of this tenure, or give it up and release it when
+        the loop has stalled. Returns the seconds to the next pass, or None
+        when there is nothing left to do.
+
+        Nothing here stamps the loop's progress: a renewer that works says
+        nothing about whether the loop does.
+        """
+        with self._lock:
+            if tenure.ended.is_set() or tenure.lost or tenure.released:
+                return None
+            # Read only now that the lock is held. A fence stamps again before
+            # it lets the lock go, so no stall judged here can release the
+            # lease between a fence's write and the effect behind it.
+            silent = self.clock() - tenure.progress
+            if not tenure.given_up and silent >= self.stall:
+                tenure.given_up = True
+                self.say(
+                    logging.ERROR,
+                    f"The watch loop has made no progress for {silent:.0f}s "
+                    f"(LEASE_STALL_SECONDS={self.stall}), so this watcher "
+                    f"gives up the lease on {self.alerts_index} for a standby "
+                    f"to take over.",
+                )
+            try:
+                # Once given up, it is only ever released, even when the loop
+                # moves again. The loop's next check finds it given up.
+                self._rewrite(tenure, "stall" if tenure.given_up else None)
+            except LeaseError as e:
+                failure = e
+            else:
+                failure = None
+            if tenure.ended.is_set():
+                # It ended while the write was out, and what the write found
+                # out belongs to a tenure that is over.
+                return None
+            now = self.clock()
+            if failure is not None:
+                self._warn_of_failure(tenure, failure, now)
+                if tenure.given_up:
+                    return RETRY_SECONDS
+                return min(RETRY_SECONDS, self._until_stall(tenure, now))
+            if tenure.lost:
+                self.say(logging.WARNING, self._lost_line(tenure, None))
+                return None
+            if tenure.released:
+                return None
+            if tenure.warned_at is not None:
+                tenure.warned_at = None
+                self.say(
+                    logging.INFO,
+                    f"Renewed the lease on {self.alerts_index} again.",
+                )
+            return min(
+                self._until_scheduled(tenure, now),
+                self._until_stall(tenure, now),
+            )
+
+    def _until_scheduled(self, tenure: Tenure, now: float) -> float:
+        """Seconds to the next renewal on the tenure's own schedule: whole
+        multiples of a third of the TTL since it began, so that a slow
+        renewal delays the next one without shifting the rest."""
+        third = self.ttl / 3
+        return third - (now - tenure.started) % third
+
+    def _until_stall(self, tenure: Tenure, now: float) -> float:
+        """Seconds until the loop's silence reaches the stall limit. The
+        renewer wakes then, so a handover does not wait for the next renewal
+        on the schedule."""
+        return max(0.0, self.stall - (now - tenure.progress))
+
     # These need the lock to be held already.
 
     def _rewrite(self, tenure: Tenure, reason: str | None = None) -> None:
@@ -722,13 +878,24 @@ class LeaseManager:
         is a released lease of ours, and its last try may have landed with
         only its answer lost. Only a lease that still reads as ours and held
         is an error then.
+
+        Once its tenure has ended, a renewal stops before the read and before
+        the write on the version read, whichever comes next, and leaves the
+        lease to the release that follows the end.
         """
         if self._put(tenure, reason):
+            return
+        # A renewal of a tenure that has ended makes no more requests, because
+        # the release that follows the end waits for the lock behind them. The
+        # end lands without the lock, so it is looked for before each of them.
+        if reason is None and tenure.ended.is_set():
             return
         seen = self.index.read(self.id)
         if self._settled(tenure, seen, reason):
             return
         tenure.version = seen.version
+        if reason is None and tenure.ended.is_set():
+            return
         if self._put(tenure, reason):
             return
         if reason is not None:
@@ -828,6 +995,27 @@ class LeaseManager:
             logging.WARNING,
             f"Could not release the lease, so it will lapse {self.ttl}s "
             f"after its last renewal: {error}",
+        )
+
+    def _warn_of_failure(
+        self, tenure: Tenure, error: LeaseError, now: float
+    ) -> None:
+        """Say that a pass of the renewer failed: the first time, and then
+        once per TTL while they keep failing. It tries again every few
+        seconds, and a long outage would otherwise bury everything else."""
+        if tenure.warned_at is not None and now - tenure.warned_at < self.ttl:
+            return
+        tenure.warned_at = now
+        what = (
+            "release the lease for a standby"
+            if tenure.given_up
+            else "renew the lease"
+        )
+        self.say(
+            logging.WARNING,
+            f"Could not {what}; trying again every {RETRY_SECONDS:g}s, and it "
+            f"lapses {self.ttl}s after its last renewal if no try lands: "
+            f"{error}",
         )
 
     def _error(self, what: str, *, brief: str) -> LeaseError:

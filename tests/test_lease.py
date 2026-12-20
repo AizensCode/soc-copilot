@@ -7,6 +7,7 @@ import dataclasses
 import hashlib
 import logging
 import threading
+import time
 from datetime import datetime
 
 import httpx
@@ -18,12 +19,14 @@ from soc_copilot.lease import (
     LeaseError,
     LeaseIndex,
     LeaseLost,
+    LeaseManager,
+    RenewerDied,
     Version,
     http_client,
     lease_id,
     settings_problem,
 )
-from tests.fake_lease import ALERTS, URL, Clock, FakeLeaseIndex, manager
+from tests.fake_lease import ALERTS, URL, VOICE, Clock, FakeLeaseIndex, manager
 
 
 @pytest.fixture(autouse=True)
@@ -497,3 +500,298 @@ def test_describe_names_everything_watchers_must_share():
     _, _, a, _ = _pair()
     for part in (NAME, lease_id(ALERTS)[:8], "300", "3600", "host-a", a.token[:8]):
         assert part in a.describe()
+
+
+# --- the renewer and the stall rule ------------------------------------------
+
+
+def test_it_renews_every_third_of_the_ttl_on_the_tenures_own_schedule(caplog):
+    caplog.set_level("INFO", logger="soc_copilot")
+    fake, clock, a, _ = _pair()
+    a.create()
+    clock.advance(100)
+    assert a.renewer_pass(a.tenure) == 100 and len(fake.writes()) == 2
+    clock.advance(100)
+    fake.before("PUT", lambda: clock.advance(30))       # a slow renewal
+    assert a.renewer_pass(a.tenure) == 70               # delays the next one, shifts nothing
+    assert caplog.records == []                         # and nobody hears about it
+
+
+def test_a_failed_renewal_is_retried_soon_and_warns_once_per_ttl(caplog):
+    caplog.set_level("INFO", logger="soc_copilot")
+    fake, clock, a, _ = _pair()
+    a.create()
+    fake.fail(503)
+    for _ in range(61):                                 # five minutes and five seconds
+        assert a.renewer_pass(a.tenure) == 5
+        clock.advance(5)
+    assert len(_levels(caplog, "WARNING")) == 2
+    fake.heal()
+    assert a.renewer_pass(a.tenure) == 95               # back on schedule
+    a.renewer_pass(a.tenure)
+    assert len(_levels(caplog, "INFO")) == 1
+    fake.fail(503)
+    a.renewer_pass(a.tenure)
+    assert len(_levels(caplog, "WARNING")) == 3         # a new outage is news again
+
+
+def test_it_wakes_the_moment_the_stall_limit_is_due():
+    fake, clock = FakeLeaseIndex(), Clock()
+    a = manager(fake, clock=clock, ttl=300, stall=650)
+    a.create()
+    clock.advance(600)
+    assert a.renewer_pass(a.tenure) == 50
+    fake.fail(503)
+    clock.advance(48)
+    assert a.renewer_pass(a.tenure) == 2                # a retry does not sleep past it either
+
+
+async def test_a_loop_without_progress_loses_the_lease(caplog):
+    fake, clock, a, _ = _pair()
+    a.create()
+    clock.advance(3600)
+    assert a.renewer_pass(a.tenure) is None
+    assert (fake.lease()["released"], fake.lease()["released_reason"]) == (True, "stall")
+    assert len(fake.writes()) == 2 and not a.held
+    [line] = _levels(caplog, "ERROR")
+    assert "3600" in line and _levels(caplog, "WARNING") == []
+    with pytest.raises(LeaseLost, match="nothing was delivered"):
+        await a.fence("nothing was delivered")
+    assert len(fake.writes()) == 2
+
+
+async def test_a_stall_release_is_retried_and_never_followed_by_a_renewal(caplog):
+    fake, clock, a, _ = _pair()
+    a.create()
+    clock.advance(3600)
+    fake.fail(503, writes_only=True)
+    for _ in range(2):
+        assert a.renewer_pass(a.tenure) == 5
+    a.stamp()                                           # the loop moves again, too late
+    with pytest.raises(LeaseLost):
+        await a.hold_check()
+    assert a.renewer_pass(a.tenure) == 5
+    fake.heal()
+    assert a.renewer_pass(a.tenure) is None
+    assert [w["released"] for w in fake.writes()] == [False, True]
+    assert len(_levels(caplog, "ERROR")) == 1
+
+
+@pytest.mark.parametrize("change", [lambda fake, b: b.take_over(b.read()), lambda fake, b: fake.drop_index()])
+def test_a_stall_release_stops_at_a_lease_that_is_not_its_own(change):
+    fake, clock, a, b = _pair()
+    a.create()
+    clock.advance(3600)
+    fake.fail(503, writes_only=True)
+    a.renewer_pass(a.tenure)
+    fake.heal()
+    change(fake, b)
+    there = fake.lease()
+    assert a.renewer_pass(a.tenure) is None
+    assert fake.lease() == there
+
+
+async def test_a_failed_stall_release_is_finished_when_the_loop_comes_back():
+    fake, clock, a, _ = _pair()
+    a.create()
+    clock.advance(3600)
+    fake.fail(503, writes_only=True)
+    a.renewer_pass(a.tenure)
+    fake.heal()
+    await a.end_tenure("stop")
+    assert fake.lease()["released_reason"] == "stall"   # why it let go, not how the loop ended
+
+
+async def test_an_outage_longer_than_the_stall_limit_is_not_a_stall():
+    fake, clock, a, _ = _pair()
+    a.create()
+    fake.cut()
+    for _ in range(2):
+        clock.advance(2000)
+        with pytest.raises(LeaseError):
+            await a.hold_check()                        # the loop is alive, only its renewals fail
+    assert a.renewer_pass(a.tenure) == 5 and a.held
+
+
+async def test_a_fence_counts_as_progress_until_its_write_has_landed():
+    fake, clock = FakeLeaseIndex(), Clock()
+    a = manager(fake, clock=clock, ttl=150, stall=300)
+    a.create()
+    clock.advance(299)
+    fake.before("PUT", lambda: clock.advance(100))      # a slow renewal
+    await a.fence("nothing was delivered")
+    clock.advance(250)                                  # 350 s after the fence began, 250 s after it passed
+    assert a.renewer_pass(a.tenure) is not None and a.held
+
+
+async def test_a_stall_is_judged_only_between_requests():
+    """Judged while a fence's write is still out, the stall could release the lease right behind that fence."""
+    fake, clock = FakeLeaseIndex(), Clock()
+    a = manager(fake, clock=clock, ttl=150, stall=300)
+    a.create()
+    renewer = threading.Thread(target=a.renewer_pass, args=(a.tenure,))
+
+    def trickle():
+        clock.advance(300)                              # the limit is reached while the write is out
+        renewer.start()
+        renewer.join(0.2)                               # time enough to look at the stamp too early
+
+    fake.before("PUT", trickle)
+    await a.fence("nothing was delivered")
+    renewer.join(5)
+    assert a.held and [w["released"] for w in fake.writes()] == [False] * 3
+
+
+def test_a_renewer_that_finds_the_lease_gone_says_who_has_it(caplog):
+    fake, _, a, b = _pair()
+    a.create()
+    b.take_over(b.read())
+    for _ in range(2):
+        assert a.renewer_pass(a.tenure) is None and not a.held
+    [line] = _levels(caplog, "WARNING")
+    assert "host-b" in line
+
+
+async def test_nothing_renews_a_tenure_that_has_ended():
+    fake, _, a, _ = _pair()
+    a.create()
+    fake.fail(503)
+    await a.end_tenure("stop")                          # the release did not land, so the lease must lapse
+    fake.heal()
+    sent = len(fake.requests)
+    assert a.renewer_pass(a.tenure) is None
+    with pytest.raises(LeaseLost):
+        await a.fence("nothing was delivered")
+    assert len(fake.requests) == sent
+
+
+async def test_a_tenure_ends_at_once_even_while_a_renewal_is_out():
+    """The release has to wait for that renewal's answer, and the renewer must not go on meanwhile."""
+    fake, _, a, _ = _pair()
+    a.create()
+    arrived, go = threading.Event(), threading.Event()
+    fake.before("PUT", lambda: (arrived.set(), go.wait(5)))
+    renewal = asyncio.create_task(asyncio.to_thread(a.renewer_pass, a.tenure))
+    await asyncio.to_thread(arrived.wait, 5)
+    ending = asyncio.create_task(a.end_tenure("stop"))
+    await asyncio.sleep(0)                              # one turn of the loop, and no answer yet
+    ended = a.tenure.ended.is_set()
+    go.set()
+    await asyncio.gather(renewal, ending)
+    assert ended and [w["released"] for w in fake.writes()] == [False, False, True]
+
+
+def test_no_exception_ends_the_renewer(caplog):
+    waits = []
+
+    def wait(event, seconds):
+        waits.append(seconds)
+        return len(waits) > 3
+
+    fake = FakeLeaseIndex()
+    a = manager(fake, clock=Clock(), wait=wait)
+    a.create()
+    fake.before("PUT", _boom)
+    a.run_renewer(a.tenure)
+    assert waits == [100, 5, 100, 100]
+    assert len(fake.writes()) == 3 and "boom" in caplog.text
+
+
+def test_a_loop_that_never_moves_again_loses_the_lease_on_time():
+    """The renewer's whole life. Nothing it does itself may count as the loop's progress."""
+    fake, clock, waits = FakeLeaseIndex(), Clock(), []
+
+    def wait(event, seconds):
+        waits.append(seconds)
+        assert len(waits) <= 36, "the stall limit has passed"
+        clock.advance(seconds)
+        return event.is_set()
+
+    a = manager(fake, clock=clock, wait=wait)
+    a.create()
+    a.run_renewer(a.tenure)
+    assert waits == [100] * 36 and fake.lease()["released_reason"] == "stall"
+    assert [w["released"] for w in fake.writes()] == [False] * 36 + [True]
+
+
+async def test_left_alone_the_thread_renews_after_a_third_of_the_ttl():
+    """Waits a third of a second for real. The other renewer tests bring their own clock and wait."""
+    fake, renewed = FakeLeaseIndex(), threading.Event()
+    a = LeaseManager(_index(fake), alerts_index=ALERTS, holder="host-a", ttl=1, stall=3600, say=VOICE)
+    began = time.monotonic()
+    a.create()
+    fake.before("PUT", renewed.set)
+    a.start_tenure()
+    assert renewed.wait(5) and time.monotonic() - began > 0.3
+    assert a.clock is time.monotonic                    # a wall clock can be set forward and end a live lease
+    await a.end_tenure("stop")
+
+
+async def test_the_renewer_is_a_daemon_that_ends_with_its_tenure():
+    _, _, a, _ = _pair()
+    a.create()
+    a.start_tenure()
+    thread = a.tenure.thread
+    running = thread.is_alive()
+    await a.end_tenure("stop")
+    thread.join(5)
+    assert running and not thread.is_alive() and thread.daemon
+
+
+async def test_a_dead_renewer_is_found_by_the_next_hold_check():
+    fake, _, a, _ = _pair()
+    a.create()
+    a.run_renewer = lambda tenure: None                 # ends at once, with its tenure still open
+    a.start_tenure()
+    a.tenure.thread.join(5)
+    await a.fence("nothing was delivered")              # the alert in flight may finish
+    fake.cut()                                          # looked for first: a silent cluster does not hide it
+    with pytest.raises(RenewerDied):
+        await a.hold_check()
+    assert a.held                                       # whoever catches this still has to release
+
+
+@pytest.mark.parametrize("ending", ["taken over", "given up", "ended"])
+async def test_a_renewer_with_a_reason_to_end_is_not_a_dead_one(ending):
+    fake, clock = FakeLeaseIndex(), Clock()
+    a = manager(fake, clock=clock, stall=0 if ending == "given up" else 3600)
+    a.create()
+    if ending == "taken over":
+        b = manager(fake, "host-b", clock=clock)
+        b.take_over(b.read())
+    a.run_renewer = a.renewer_pass                      # one pass, then the thread is gone
+    a.start_tenure()
+    a.tenure.thread.join(5)
+    if ending == "ended":
+        await a.end_tenure("stop")
+    with pytest.raises(LeaseLost):                      # the loop stands by; it does not exit 2
+        await a.hold_check()
+
+
+async def test_a_renewer_that_ends_while_the_check_looks_is_not_a_dead_one():
+    _, _, a, _ = _pair()
+    a.create()
+
+    class Ending:
+        def is_alive(self):
+            a.tenure.lost = "host-b has it now"         # it sets its flag, and then it ends
+            return False
+
+    a.tenure.thread = Ending()
+    with pytest.raises(LeaseLost):
+        await a.hold_check()
+
+
+async def test_a_renewer_that_cannot_start_counts_as_dead(monkeypatch, caplog):
+    _, _, a, _ = _pair()
+    a.create()
+
+    def no_threads(self):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", no_threads)
+        a.start_tenure()
+    assert len(_levels(caplog, "ERROR")) == 1
+    with pytest.raises(RenewerDied):
+        await a.hold_check()
