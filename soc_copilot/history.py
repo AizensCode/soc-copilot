@@ -596,7 +596,10 @@ class AlertHistoryStore:
     ) -> None:
         """Append the watch loop's own progress on one alert: "started"
         before it commits to working the alert, "completed" once every
-        effect has landed (the durable twin of the in-memory `seen` set).
+        effect has landed (the durable twin of the in-memory `seen` set),
+        and "lost" when a run left "started" must never be resumed,
+        because another watcher may have worked the queue since
+        (soc_copilot/standby.py).
 
         This is the ONLY evidence that an alert's work was interrupted, and
         soc_copilot/resume.py resumes nothing without it. Inferring
@@ -643,6 +646,31 @@ class AlertHistoryStore:
         is never handed out to be mutated (the sibling accessors can
         afford to hand out fresh copies; this one cannot).
         """
+        return self._fold_watch_progress().get(alert_id)
+
+    def interrupted_runs(self) -> list[dict]:
+        """A copy of the latest progress event of every alert whose latest
+        phase is "started": the runs this watcher claimed and has neither
+        finished nor marked lost, the only ones find_resumable may resume.
+
+        The tenure rule reads them before a standby takes the lease
+        (soc_copilot/standby.py). Copies, because the events are the very
+        dicts the ledger's log caches, and a caller that changed one would
+        change what watch_progress, and find_resumable after it, reads.
+        This is read only when a standby is about to take the lease, never
+        per alert, so the copies cost nothing that matters.
+        """
+        return [
+            dict(rec)
+            for rec in self._fold_watch_progress().values()
+            if rec.get("phase") == "started"
+        ]
+
+    def _fold_watch_progress(self) -> dict[str, dict]:
+        """The latest progress event per alert, with the lines appended
+        since the last look folded in. Both readers above go through here,
+        so the ledger has a single fold, and it starts over only when the
+        file's generation changes. Internal: the map is live."""
         records = self._logs[WATCH_PROGRESS].records()
         if self._logs[WATCH_PROGRESS].generation != self._watch_progress_gen:
             # The file was replaced or truncated: the prefix we folded is
@@ -657,7 +685,7 @@ class AlertHistoryStore:
             # Committed per row, so a raising line cannot leave the view
             # claiming to have folded records it skipped.
             self._watch_progress_seen = row + 1
-        return self._watch_progress_view.get(alert_id)
+        return self._watch_progress_view
 
     def record(
         self,

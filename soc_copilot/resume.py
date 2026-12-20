@@ -161,7 +161,12 @@ def find_resumable(
     # for an alert an analyst RE-OPENS after a completed run. The second
     # is the dangerous one: it made a deliberate demand for a second look
     # answered with the stale verdict, re-acknowledged, with a WARNING
-    # asserting a crash that never happened.
+    # asserting a crash that never happened. A "lost" entry ends a claim
+    # for that same reason. A watcher about to take the lease marks every
+    # run it left "started" lost, unless the lease last named this very
+    # instance (soc_copilot/standby.py): another watcher may have worked
+    # the queue meanwhile and finished such an alert, and an analyst may
+    # have re-opened it since.
     progress = store.watch_progress(alert.alert_id)
     if progress is None or progress.get("phase") != "started":
         return None

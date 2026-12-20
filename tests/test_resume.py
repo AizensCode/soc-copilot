@@ -428,3 +428,13 @@ def test_the_resumed_precedent_is_recomputed_not_replayed(tmp_path):
     close, why = should_auto_close(resumed)
     assert close is False
     assert "overturned" in why
+
+
+def test_a_run_marked_lost_is_not_resumable(tmp_path):
+    """Another watcher held the queue in between, so the alert may have
+    been finished, and re-opened, since this attempt recorded its verdict."""
+    store, alert = _store(tmp_path), _alert()
+    _interrupted(store, alert, attempt_id="try-1")
+    assert find_resumable(store, alert) is not None
+    store.record_watch_progress(alert.alert_id, "d1", "lost", attempt_id="try-1")
+    assert find_resumable(store, alert) is None
