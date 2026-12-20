@@ -72,6 +72,7 @@ class CycleReport:
     failed: int = 0        # alerts whose _work_alert raised
     crashed: bool = False  # the cycle itself died before working alerts
     failed_ids: set[str] = field(default_factory=set)
+    causes: tuple[str, ...] = ()  # what failed outside any single alert
 
     @property
     def sick(self) -> bool:
