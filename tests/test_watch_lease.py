@@ -3,13 +3,21 @@
     uv run pytest tests/test_watch_lease.py -v
 """
 import asyncio
+import contextlib
+import dataclasses
+import threading
+from time import monotonic
 
 import pytest
 
+import soc_copilot.config as config_mod
 import soc_copilot.main as main
 from soc_copilot import httpio
+from soc_copilot.history import AlertHistoryStore
+from soc_copilot.lease import lease_id
+from soc_copilot.standby import Takeover
 from soc_copilot.watchdog import CycleReport, Watchdog
-from tests.fake_lease import Clock, FakeLeaseIndex, manager
+from tests.fake_lease import ALERTS, URL, Clock, FakeLeaseIndex, manager
 from tests.test_watch import (
     _alert,
     _closing_inv,
@@ -21,6 +29,7 @@ from tests.test_watch import (
     _work,
 )
 from tests.test_watchdog import _CapturingWebhook, _configure_webhook, _cycle_args
+from tests.virtual_time import VirtualTime
 
 NAME = FakeLeaseIndex.NAME
 CYCLE = dict(agentic=False, tiered=False, auto_close=True, notify=False, case=False, dedup_window=None)
@@ -236,3 +245,427 @@ async def test_finishing_an_alert_is_progress_even_when_it_failed(tmp_path):
     report = await main._watch_once(copilot, source, set(), lease=lease, **CYCLE)
     assert report.failed_ids == {"A1"}                  # an ordinary failure is still the alert's own
     assert lease.tenure.progress == clock() and lease.held
+
+
+# --- the two roles, startup and the shell -------------------------------------
+
+
+def _raise(error):
+    def call(*a, **k):
+        raise error
+    return call
+
+
+def test_the_lease_flag_is_off_unless_asked():
+    assert main._parse_args(["--watch"])[1].lease is False
+    assert main._parse_args(["--watch", "60", "--lease"])[1].lease is True
+    assert "[--lease]" in main.USAGE
+
+
+@pytest.mark.parametrize("interval, slept", [(3600, [10] * 2), (25, [10, 10, 5])])
+async def test_a_lost_lease_ends_the_sleep_within_ten_seconds(tmp_path, monkeypatch, interval, slept):
+    fake, _, lease, _, _ = _bench(tmp_path)
+    naps = []
+
+    async def nap(stop, seconds):
+        naps.append(seconds)
+        if interval == 3600 and len(naps) == 2:
+            _steal(fake)
+            lease.renewer_pass(lease.tenure)
+        return True
+
+    monkeypatch.setattr(main, "_sleep_or_stop", nap)
+    assert await main._pause(asyncio.Event(), interval, lease) is True
+    assert naps == slept
+
+
+async def test_without_a_lease_the_sleep_is_one_piece(monkeypatch):
+    naps = []
+
+    async def nap(stop, seconds):
+        naps.append(seconds)
+        return True
+
+    monkeypatch.setattr(main, "_sleep_or_stop", nap)
+    assert await main._pause(asyncio.Event(), 3600) is True and naps == [3600]
+
+
+async def test_every_tenure_begins_with_a_feedback_sync_and_the_sync_is_progress(tmp_path, monkeypatch):
+    fake, clock, lease, copilot, source = _bench(tmp_path)
+    progress, synced = lambda: clock() - lease.tenure.progress, []
+
+    async def sync(client, history):
+        synced.append(progress())
+        clock.advance(700)
+        return [], [], []
+
+    async def cycle(*a, **k):
+        synced.append(progress())
+
+    async def stopped(stop, seconds):
+        return False
+
+    monkeypatch.setattr("soc_copilot.casemgmt.sync_dispositions", sync)
+    monkeypatch.setattr("soc_copilot.casemgmt.TheHiveClient", lambda: None)
+    monkeypatch.setattr(main, "_run_watch_cycle", cycle)
+    monkeypatch.setattr(main, "_sleep_or_stop", stopped)
+    clock.advance(50)
+    for _ in range(2):                                  # two tenures, moments apart
+        await main._work_queue(copilot, source, set(), Watchdog(), _cycle_args(), asyncio.Event(), feedback=True, lease=lease)
+    assert synced == [0, 0, 0, 0]                       # stamped before and after each sync
+
+
+@pytest.mark.parametrize("leased", [True, False])
+async def test_failed_polls_add_up_and_cost_no_lease(tmp_path, monkeypatch, leased):
+    """A watcher that polls in vain pages and exits by the watchdog's rules. It does not hand the queue over."""
+    _configure_webhook(monkeypatch)
+    _, _, lease, copilot, source = _bench(tmp_path)
+    source.fetch_alert_hits = _raise(RuntimeError("Elastic is down"))
+    dog, streak = Watchdog(), []
+
+    async def pause(*a):
+        streak.append(dog.consecutive_sick)
+        return len(streak) < 3
+
+    monkeypatch.setattr(main, "_pause", pause)
+    await main._work_queue(copilot, source, set(), dog, _cycle_args(), asyncio.Event(), lease=lease if leased else None)
+    assert streak == [1, 2, 3]
+
+
+@pytest.mark.parametrize("trouble", [_steal, lambda fake: fake.cut()])
+async def test_no_lease_trouble_escapes_the_loop(tmp_path, monkeypatch, trouble):
+    """Out of _run_watch it would end the process as a configuration error."""
+    fake, _, lease, copilot, source = _bench(tmp_path, "A1")
+
+    async def sync(client, history):
+        return [], [], []
+
+    async def stopped(stop, seconds):
+        return False
+
+    monkeypatch.setattr("soc_copilot.casemgmt.sync_dispositions", sync)
+    monkeypatch.setattr("soc_copilot.casemgmt.TheHiveClient", lambda: None)
+    monkeypatch.setattr(main, "_sleep_or_stop", stopped)
+    trouble(fake)
+    await main._work_queue(copilot, source, set(), Watchdog(), _cycle_args(), asyncio.Event(), feedback=True, lease=lease)
+    assert source.calls == []
+
+
+def _waiting(tmp_path, monkeypatch, who="host-b"):
+    """A standby's parts on virtual time."""
+    _configure_webhook(monkeypatch)
+    time, fake = VirtualTime(), FakeLeaseIndex()
+    monkeypatch.setattr(main, "_sleep_or_stop", time.sleep_or_stop)
+    history = AlertHistoryStore(tmp_path / who / "investigations.jsonl", writer=who)
+    return time, fake, manager(fake, who, clock=time), history, asyncio.Event()
+
+
+async def test_a_standby_that_could_not_take_over_pages_after_three_intervals(tmp_path, monkeypatch):
+    time, fake, lease, history, stop = _waiting(tmp_path, monkeypatch)
+    fake.cut()
+    pages = []
+
+    async def script():
+        for _ in range(4):
+            await time.sleep(60.5)
+            pages.append(len(_CapturingWebhook.posted))
+        stop.set()
+
+    ends = await time.run(b=main._stand_by(lease, history, Watchdog(), stop, 60), script=script())
+    assert pages == [0, 0, 1, 1] and ends["b"] is None
+    text = _CapturingWebhook.posted[0]["text"]
+    assert "standby" in text and f"reading the lease in {NAME} (no answer)" in text
+
+
+async def test_a_standby_exits_2_after_thirty_intervals(tmp_path, monkeypatch):
+    time, fake, lease, history, stop = _waiting(tmp_path, monkeypatch)
+    fake.fail(403)
+
+    async def script():
+        await time.sleep(1811)
+        stop.set()
+
+    ends = await time.run(b=main._stand_by(lease, history, Watchdog(), stop, 60), script=script())
+    assert isinstance(ends["b"], main.WatchdogExit) and ends["b"].code == 2
+
+
+async def test_a_standby_asked_to_stop_neither_pages_nor_exits_2(tmp_path, monkeypatch):
+    time, fake, lease, history, stop = _waiting(tmp_path, monkeypatch)
+    fake.fail(503)
+    fake.before("GET", lambda: time() >= 1060 and stop.set(), times=99)     # during the read that ends the interval
+    ends = await time.run(b=main._stand_by(lease, history, Watchdog(page_after=1, exit_after=1), stop, 60))
+    assert time() == 1060 and ends["b"] is None and _CapturingWebhook.posted == []
+
+
+async def test_taking_the_lease_ends_a_sick_streak(tmp_path, monkeypatch, caplog):
+    time, fake, lease, history, stop = _waiting(tmp_path, monkeypatch)
+    fake.cut()
+    dog = Watchdog()
+
+    async def script():
+        await time.sleep(175)                           # two sick intervals and most of a third
+        fake.heal()
+
+    ends = await time.run(b=main._stand_by(lease, history, dog, stop, 60), script=script())
+    assert ends["b"].how == "created" and dog.consecutive_sick == 0
+    assert time() == 1180 and _CapturingWebhook.posted == []        # an interval that ends in a takeover is quiet
+    assert any("recovered" in line and "standby" in line for line in _levels(caplog, "WARNING"))
+
+
+async def test_a_short_poll_interval_is_also_the_read_interval(tmp_path, monkeypatch):
+    time, fake, lease, history, stop = _waiting(tmp_path, monkeypatch)
+    manager(fake, clock=time).create()
+
+    async def script():
+        await time.sleep(19)
+        stop.set()
+
+    await time.run(b=main._stand_by(lease, history, Watchdog(), stop, 4), script=script())
+    assert len([r for r in fake.requests if r[0] == "host-b"]) == 5
+
+
+CREATED = Takeover("created", None, None, None)
+
+
+@pytest.mark.parametrize("ending, reason", [
+    (None, "stop"), (main.WatchdogExit(2), "watchdog"), (SystemExit(2), "error"),
+    (RuntimeError("a bug"), "error"), (asyncio.CancelledError(), "error"),
+])
+async def test_every_way_out_of_a_tenure_releases_the_lease(tmp_path, ending, reason):
+    fake, clock, lease, _, _ = _bench(tmp_path)
+    clock.advance(5)
+
+    async def work():
+        assert lease.tenure.thread.is_alive() and lease.tenure.progress == clock()
+        if ending:
+            raise ending
+
+    with pytest.raises(type(ending)) if ending else contextlib.nullcontext():
+        await main._hold_tenure(lease, CREATED, work)
+    assert (fake.lease()["released"], fake.lease()["released_reason"]) == (True, reason)
+
+
+async def test_a_dead_renewer_releases_the_lease_and_exits_2(tmp_path, monkeypatch, caplog):
+    _configure_webhook(monkeypatch)
+    fake, _, lease, copilot, source = _bench(tmp_path, "A1")
+    lease.run_renewer = lambda tenure: None             # ends at once, with its tenure still open
+
+    async def work():
+        lease.tenure.thread.join(5)
+        await main._run_watch_cycle(copilot, source, set(), Watchdog(), _cycle_args(), lease=lease)
+
+    with pytest.raises(SystemExit) as caught:
+        await main._hold_tenure(lease, CREATED, work)
+    assert caught.value.code == 2 and source.calls == []
+    assert len(_levels(caplog, "ERROR")) == 1
+    assert fake.lease()["released_reason"] == "error"
+
+
+@pytest.mark.parametrize("reason, pages", [("stall", 1), ("stop", 0), ("watchdog", 0), ("error", 0)])
+async def test_only_a_takeover_after_a_stall_pages(tmp_path, monkeypatch, caplog, reason, pages):
+    _configure_webhook(monkeypatch)
+    _, _, lease, _, _ = _bench(tmp_path)
+
+    async def work():
+        assert lease.held and len(_CapturingWebhook.posted) == pages        # before any work
+
+    await main._hold_tenure(lease, Takeover("released", "host-z", reason, None), work)
+    assert all("host-z" in p["text"] for p in _CapturingWebhook.posted)
+    assert any("host-z" in line and reason in line for line in _levels(caplog, "WARNING"))
+
+
+async def test_a_lease_won_just_before_a_crash_is_still_released(tmp_path, monkeypatch):
+    time, fake, lease, history, stop = _waiting(tmp_path, monkeypatch)
+    monkeypatch.setattr(main, "_hold_tenure", _raise(RuntimeError("a bug")))
+    with pytest.raises(RuntimeError):
+        await main._take_turns(lease, history, _unreached, stop, 60)
+    assert fake.lease()["released_reason"] == "error"
+
+
+async def test_a_sick_streak_outlives_a_short_spell_standing_by_and_not_a_long_one(tmp_path, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="soc_copilot")
+    time, fake, lease, history, stop = _waiting(tmp_path, monkeypatch)
+    streaks, rival = [], manager(fake, "host-z", clock=time)
+
+    async def work(dog):
+        if not streaks:
+            await time.sleep(700)                       # the time away counts from a tenure's end, however long it was
+        for _ in range(2):                              # two sick cycles in every tenure
+            await main._judge(dog, CycleReport(crashed=True))
+        streaks.append(dog.consecutive_sick)
+        if len(streaks) == 3:
+            stop.set()
+            return
+        rival.take_over(rival.read())                   # lost it: stand by until the rival lets go
+        lease.renewer_pass(lease.tenure)
+
+    async def script():
+        await time.sleep(700 + 500)                     # under two TTLs of 300
+        await rival.end_tenure("stop")
+        await time.sleep(700)                           # over two TTLs
+        rival.renewer_pass(rival.tenure)
+        await rival.end_tenure("stop")
+
+    async def keep_renewing():
+        for _ in range(19):
+            await time.sleep(100)
+            if rival.tenure:
+                rival.renewer_pass(rival.tenure)
+
+    await time.run(b=main._take_turns(lease, history, work, stop, 60), script=script(), renewer=keep_renewing())
+    assert streaks == [2, 4, 2] and len(_CapturingWebhook.posted) == 1
+    assert len([line for line in _levels(caplog, "INFO") if "host-z" in line]) == 2     # each spell says whom it waits for
+
+
+def _configure(monkeypatch, **over):
+    monkeypatch.setattr(config_mod, "settings", dataclasses.replace(config_mod.Settings(), **over))
+
+
+def _elastic(fake, monkeypatch, hits=(), url=URL):
+    monkeypatch.setattr("soc_copilot.lease.http_client", lambda: fake.client("host-a"))
+    source = _FakeSource(hits=list(hits))
+    source.url, source.api_key, source.alerts_index = url, "key", ALERTS
+    return source
+
+
+@pytest.mark.parametrize("trouble", [
+    lambda fake: fake.cut(), lambda fake: fake.fail(503), lambda fake: fake.fail(429),
+])
+async def test_an_unreachable_cluster_at_startup_means_standing_by(monkeypatch, caplog, trouble):
+    _configure(monkeypatch)
+    fake = FakeLeaseIndex()
+    trouble(fake)
+    lease = await main._open_lease(_elastic(fake, monkeypatch), "host-a")
+    assert not lease.held and len(_levels(caplog, "WARNING")) == 1
+
+
+async def test_the_lease_is_opened_with_the_operators_settings(monkeypatch):
+    _configure(monkeypatch, LEASE_TTL_SECONDS=150, LEASE_STALL_SECONDS=7200, ELASTIC_LEASE_INDEX="desk-leases")
+    fake = FakeLeaseIndex()
+    lease = await main._open_lease(_elastic(fake, monkeypatch), "host-a")
+    assert (lease.holder, lease.alerts_index, lease.ttl, lease.stall) == ("host-a", ALERTS, 150, 7200)
+    assert list(fake.mappings) == ["desk-leases"] and lease.clock is monotonic
+
+
+@pytest.mark.parametrize("trouble", [
+    lambda fake: fake.fail(401), lambda fake: fake.fail(403),
+    lambda fake: fake.fail(403, writes_only=True, after=1),             # may create the index, may not write to it
+    lambda fake: setattr(fake, "may_create", False),
+])
+async def test_a_key_that_may_not_use_the_lease_index_exits_1(monkeypatch, caplog, trouble):
+    _configure(monkeypatch)
+    fake = FakeLeaseIndex()
+    trouble(fake)
+    with pytest.raises(SystemExit) as caught:
+        await main._open_lease(_elastic(fake, monkeypatch), "host-a")
+    assert caught.value.code == 1
+    [line] = _levels(caplog, "ERROR")
+    assert NAME in line and "view_index_metadata" in line and "create_index" in line
+
+
+@pytest.mark.parametrize("url", ["es.test:9200", "http://es.test:port"])
+async def test_a_mistyped_elastic_url_exits_1_with_one_line(monkeypatch, caplog, url):
+    _configure(monkeypatch)
+    source = _FakeSource()
+    source.url, source.api_key, source.alerts_index = url, "key", ALERTS
+    with pytest.raises(SystemExit) as caught:
+        await main._open_lease(source, "host-a")
+    assert caught.value.code == 1
+    [line] = _levels(caplog, "ERROR")
+    assert "ELASTIC_URL" in line and "view_index_metadata" not in line      # nothing is wrong with the key
+
+
+def _shell(monkeypatch, copilot, source, argv, naps=1, slept=None, **settings):
+    """_run_watch with every outside edge faked; the operator stops it during sleep number `naps`."""
+    _configure(monkeypatch, **settings)
+    slept = [] if slept is None else slept
+
+    async def nap(stop, seconds):
+        slept.append(seconds)
+        assert len(slept) <= naps, "it went on after the stop"
+        if len(slept) == naps:
+            stop.set()
+        return not stop.is_set()
+
+    monkeypatch.setattr(main, "_sleep_or_stop", nap)
+    monkeypatch.setattr(main, "_install_stop_handler", lambda stop: None)
+    monkeypatch.setattr(main, "_require_investigation_keys", lambda: None)
+    monkeypatch.setattr(main, "SOCCopilot", lambda: copilot)
+    monkeypatch.setattr("soc_copilot.elastic.ElasticAlertSource", lambda: source)
+    return main._run_watch(main._parse_args(argv)[1])
+
+
+async def test_the_shell_works_the_queue_under_the_lease_and_lets_go(tmp_path, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="soc_copilot")
+    fake, copilot = FakeLeaseIndex(), _FakeCopilot(tmp_path, {"A1": _closing_inv("A1")})
+    copilot.history.writer = "host-a"
+    source = _elastic(fake, monkeypatch, hits=[("d1", _alert("A1"))])
+    shell, asked = _shell(monkeypatch, copilot, source, ["--watch", "60", "--lease", "--auto-close"]), []
+    monkeypatch.setattr(main, "_install_stop_handler", lambda stop: asked.append(len(fake.requests)))
+    await shell
+    assert asked == [0]                                 # a stop during the startup check drains like any other
+    assert copilot.investigated == ["A1"] and source.status == {"d1": "closed"}
+    assert (fake.lease()["holder"], fake.lease()["released_reason"]) == ("host-a", "stop")
+    assert [w["released"] for w in fake.writes()] == [False] * 5 + [True]   # taken, two checks, two fences, let go
+    [startup] = [line for line in _levels(caplog, "INFO") if line.startswith("Watching")]
+    for part in (ALERTS, NAME, lease_id(ALERTS)[:8], "300", "3600", "host-a", fake.lease()["token"][:8]):
+        assert part in startup                          # what an operator compares between watchers
+    assert "Stopped cleanly" in _levels(caplog, "INFO")[-1]
+    assert threading.get_ident() not in fake.threads
+
+
+async def test_an_outage_at_startup_never_escapes_the_shell(tmp_path, monkeypatch, caplog):
+    fake, copilot, slept = FakeLeaseIndex(), _FakeCopilot(tmp_path, {"A1": _closing_inv("A1")}), []
+    source = _elastic(fake, monkeypatch, hits=[("d1", _alert("A1"))])
+    fake.cut()
+    await _shell(monkeypatch, copilot, source, ["--watch", "7", "--lease"], naps=3, slept=slept)
+    assert source.calls == [] and copilot.investigated == [] and slept == [7, 7, 7]
+    _, standby = _levels(caplog, "WARNING")             # the shell's own line, then the lease's through the shell's voice
+    assert NAME in standby
+
+
+async def test_the_shell_without_the_flag_never_touches_the_lease_index(tmp_path, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="soc_copilot")
+    fake, copilot, slept = FakeLeaseIndex(), _FakeCopilot(tmp_path, {"A1": _closing_inv("A1")}), []
+    source = _elastic(fake, monkeypatch, hits=[("d1", _alert("A1"))])
+    await _shell(monkeypatch, copilot, source, ["--watch", "45"], naps=2, slept=slept, LEASE_TTL_SECONDS=1)
+    assert copilot.investigated == ["A1"] and fake.requests == [] and slept == [45, 45]
+    assert [c[0] for c in source.calls] == ["fetch", "push", "status", "fetch"]
+    assert "Stopped cleanly" in _levels(caplog, "INFO")[-1]
+
+
+@pytest.mark.parametrize("flags, naps", [([], 2), (["--lease"], 4)])      # the stop comes in the second cycle's sleep
+async def test_the_shell_still_syncs_feedback_when_it_is_due(tmp_path, monkeypatch, flags, naps):
+    calls = []
+
+    async def sync(client, history):
+        calls.append("sync")
+        return ["a ruling"], [], ["a refused ruling"]
+
+    async def annotate(changed, *, stop):
+        calls.append(("annotate", changed))
+
+    monkeypatch.setattr("soc_copilot.casemgmt.sync_dispositions", sync)
+    monkeypatch.setattr("soc_copilot.casemgmt.TheHiveClient", lambda: None)
+    monkeypatch.setattr(main, "_print_rejected_rulings", lambda refused: calls.append(("refused", refused)))
+    monkeypatch.setattr(main, "_print_rulings", lambda changed, known: calls.append(("rulings", changed, known)))
+    monkeypatch.setattr(main, "_annotate_elastic", annotate)
+    fake, copilot = FakeLeaseIndex(), _FakeCopilot(tmp_path, {"A1": _closing_inv("A1")})
+    source = _elastic(fake, monkeypatch, hits=[("d1", _alert("A1"))])
+    await _shell(monkeypatch, copilot, source, ["--watch", "25", *flags], naps=naps,
+                 THEHIVE_URL="http://hive.test", THEHIVE_API_KEY="key")
+    assert [c[0] for c in source.calls].count("fetch") == 2
+    assert calls == ["sync", ("refused", ["a refused ruling"]), ("rulings", ["a ruling"], set()), ("annotate", ["a ruling"])]
+
+
+@pytest.mark.parametrize("interval, over, names", [
+    ("60", {"LEASE_TTL_SECONDS": 10}, "LEASE_TTL_SECONDS"), ("1801", {}, "LEASE_STALL_SECONDS"),
+])
+async def test_bad_lease_settings_exit_before_anything_is_built(monkeypatch, caplog, interval, over, names):
+    source = _elastic(FakeLeaseIndex(), monkeypatch)
+    shell = _shell(monkeypatch, None, source, ["--watch", interval, "--lease"], **over)
+    monkeypatch.setattr(main, "SOCCopilot", _raise(AssertionError("built before the settings were checked")))
+    with pytest.raises(SystemExit) as caught:
+        await shell
+    assert caught.value.code == 1
+    assert len(_levels(caplog, "ERROR")) == 1 and names in _levels(caplog, "ERROR")[0]
