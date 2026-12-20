@@ -91,6 +91,15 @@ Two opt-in flags cut the cost of volume. `--dedup` suppresses near-duplicate rep
 uv run soc-copilot --watch 60 --auto-close --dedup --tiered
 ```
 
+`--lease` lets several watchers share one alert queue for failover, not for throughput. Start every watcher of the queue with it. One of them holds the queue's lease in Elasticsearch and works the queue, and the others stand by and take over when it dies, stops or hangs. Each watcher needs its own `INSTANCE_ID` and `HISTORY_PATH`, and all of them need the same `ELASTIC_ALERTS_INDEX` and the same lease settings. The key also needs `read`, `write` and `view_index_metadata` on the lease index (`ELASTIC_LEASE_INDEX`, default `soc-copilot-leases`), plus `create_index` unless the index already exists. A second watcher on the same machine can set its own two values in front of the command, because a variable that is already set wins over `.env`:
+
+```bash
+uv run soc-copilot --watch 60 --lease
+INSTANCE_ID=desk-b HISTORY_PATH=data/history-b/investigations.jsonl uv run soc-copilot --watch 60 --lease
+```
+
+The [runbook](../deploy/RUNBOOK.md#running-standbys) covers the lease settings, how long a failover takes, and what a standby pages about.
+
 ## Analyst feedback and reports
 
 `--sync-feedback` pulls analyst rulings back from TheHive into the copilot's memory, so prior sightings carry the human's verdict beside the copilot's own. `--scorecard` prints how often the copilot's verdict matches the analyst's ruling, with the agreement rate and the list of disagreements and analyst notes.

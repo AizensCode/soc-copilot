@@ -21,7 +21,7 @@ These notes cover the parts of the project that taught me something. Each one po
 - [Memory and analyst feedback](design/memory.md): cross-alert memory, campaign correlation, analyst rulings, shared memory for a team, history rotation and inventory proposals.
 - [Reports for the SOC](design/reporting.md): the morning digest, the scorecard, the detection tuning report and the coverage report.
 - [Alert families and enrichment](design/alert-families.md): phishing headers, attachments and QR codes, OAuth consent grants, WAF false positives, internal log search and sandbox behaviour.
-- [Running unattended](design/operations.md): watch-loop robustness, the dead-man's switch, structured logging and resuming after a crash.
+- [Running unattended](design/operations.md): watch-loop robustness, the dead-man's switch, structured logging, resuming after a crash and one active watcher with standbys.
 
 ## Status
 

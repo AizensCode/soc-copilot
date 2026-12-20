@@ -88,6 +88,8 @@ soc-copilot/
 │   ├── dedup.py            # Near-duplicate suppression: no second LLM spend on a repeat
 │   ├── routing.py          # Tiered model routing: cheap first pass, strong model for anything not cleanly disposable
 │   ├── resume.py           # Cross-restart dedupe: finish an interrupted run instead of redoing it
+│   ├── lease.py            # The queue's lease (--lease): one watcher works, the others stand by
+│   ├── standby.py          # Standing by: when to take the lease over, and the tenure rule
 │   ├── rotate.py           # History rotation: retention by archiving, never a delete
 │   ├── report.py           # Renders an investigation as a self-contained HTML report
 │   ├── elastic.py          # Elastic SIEM source: pull ECS alerts, push results
@@ -174,6 +176,8 @@ soc-copilot/
 │   ├── calibrate.py        # Calibration runner: recorded pass rates per property
 │   ├── ab_compare.py       # Model A/B: is the new model safe to switch to?
 │   ├── fake_memory.py      # A fake Elasticsearch, faithful to what shared memory uses
+│   ├── fake_lease.py       # A fake Elasticsearch, faithful to exactly what leasing uses
+│   ├── virtual_time.py     # One clock for several watch loops in one test, with no real waiting
 │   ├── test_actions.py     # Typed response actions (no API)
 │   ├── test_agentic_parse.py# Parsing the agent's final turn (no API)
 │   ├── test_ab_compare.py  # A/B diff arithmetic and report shape (no API)
@@ -185,6 +189,7 @@ soc-copilot/
 │   ├── test_enricher_wiring.py# Deterministic enrichers attached in both modes (no API)
 │   ├── test_eval_checks.py # The shared expectation predicate (no API)
 │   ├── test_inventory.py   # Environment-context proposals (no API)
+│   ├── test_lease.py       # The lease on its own: requests, renewer, stall rule, settings (no API)
 │   ├── test_memory.py      # Where the desk's memory lives: JSONL and Elastic (no API)
 │   ├── test_phishing.py    # The deterministic phishing analyzer (no API)
 │   ├── test_resume.py      # The cross-restart resume policy (no API)
@@ -193,8 +198,10 @@ soc-copilot/
 │   ├── test_rules.py       # The detection inventory (no API)
 │   ├── test_sanity.py      # Pytest infrastructure works (no API)
 │   ├── test_shared_memory_safety.py# What sharing a memory does and does not share (no API)
+│   ├── test_standby.py     # Standing by, taking over, and the tenure rule (no API)
 │   ├── test_textsafe.py    # Untrusted strings in operator-facing text (no API)
 │   ├── test_tuning.py      # The detection tuning report (no API)
+│   ├── test_watch_lease.py # The watch loop under a lease: checks, fences, roles, two watchers (no API)
 │   ├── alert_loading.py    # Shared loader: native fixtures + ECS hits via normalize_hit
 │   └── expectations.py     # Per-alert correctness criteria
 ├── data/
