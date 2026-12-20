@@ -161,9 +161,12 @@ def test_writes_answer_with_the_version_or_none():
 
 
 def test_a_write_refused_for_want_of_an_index_is_none_like_a_conflict():
-    index = _index(FakeLeaseIndex(auto_create=False))
+    fake = FakeLeaseIndex(auto_create=False)
+    index = _index(fake)
     assert index.create("x", BODY) is None
     assert index.replace("x", BODY, Version(0, 1)) is None
+    assert [method for _, method, _, _ in fake.requests] == ["PUT", "PUT"]     # both were asked, and refused with a 404
+    assert NAME not in fake.mappings
 
 
 def test_a_read_returns_who_holds_it():
@@ -250,6 +253,8 @@ def test_a_probe_overtaken_by_another_passes():
     fake.before("GET", lambda: fake.touch("probe-1"))
     fake.before("GET", lambda: fake.before("PUT", lambda: fake.touch("probe-1")))
     _index(fake).probe("probe-1", BODY)
+    assert [method for _, method, _, _ in fake.requests] == ["PUT", "GET", "PUT"]
+    assert len(fake._accepted) == 1                     # its second write was refused, and that is fine
 
 
 def test_a_probe_that_vanishes_is_an_error():
@@ -426,6 +431,49 @@ async def test_a_release_goes_through_on_a_version_it_did_not_know():
     fake.touch()                                        # an earlier renewal landed and its answer was lost
     await a.end_tenure("stop")
     assert fake.lease()["released"] is True
+
+
+async def test_a_release_that_landed_never_says_the_lease_will_lapse(caplog):
+    """The try on the version read can be refused because that very try landed with its answer
+    lost. One more read says so by the token: the lease is released, and nothing lapses."""
+    fake, _, a, _ = _pair()
+    a.create()
+    fake.lose_answers(2)
+    with pytest.raises(LeaseError):
+        await a.hold_check()                            # the renewal landed, and both its answers were lost
+    assert a.held and fake.version() != tuple(a.tenure.version)
+    sent = len(fake.requests)
+    fake.before("GET", fake.lose_answers)               # the try after the read lands, and its answer is lost
+    await a.end_tenure("stop")
+    asked = [(method, body.get("released")) for _, method, _, body in fake.requests[sent:]]
+    # refused on the old version, read as ours, landed and its replay refused, and read as released
+    assert asked == [("PUT", True), ("GET", None), ("PUT", True), ("PUT", True), ("GET", None)]
+    assert (fake.lease()["released"], fake.lease()["released_reason"]) == (True, "stop")
+    assert a.tenure.released is True and a.tenure.lost is None
+    assert len(fake.writes()) == 3                      # the create, the renewal and the release
+    assert not [line for line in _levels(caplog, "WARNING") if "lapse" in line]
+
+
+async def test_a_release_overtaken_on_its_last_try_leaves_the_new_holder_alone(caplog):
+    """The same read can show that another watcher took the lease in between. Then it is that
+    watcher's lease, so it is left alone, and it does not lapse."""
+    fake, _, a, _ = _pair()
+    a.create()
+    fake.touch()                                        # an earlier renewal landed and its answer was lost
+
+    def host_b_takes_it():
+        fake.plant(fake.lease() | {"holder": "host-b", "token": "other"})
+
+    fake.before("GET", lambda: fake.before("PUT", host_b_takes_it))   # after the read, before the try on the version read
+    sent = len(fake.requests)
+    await a.end_tenure("stop")
+    assert (fake.lease()["holder"], fake.lease()["released"]) == ("host-b", False)
+    assert len(fake.writes()) == 1                      # the create: nothing was written over host-b's lease
+    assert not [line for line in _levels(caplog, "WARNING") if "lapse" in line]
+    assert (a.tenure.lost, a.tenure.released) == ("host-b has it now", False)
+    asked = [(method, body.get("released")) for _, method, _, body in fake.requests[sent:]]
+    # refused on the old version, read as ours, refused again, and read as host-b's
+    assert asked == [("PUT", True), ("GET", None), ("PUT", True), ("GET", None)]
 
 
 @pytest.mark.parametrize("trouble", [
@@ -624,6 +672,26 @@ async def test_a_fence_counts_as_progress_until_its_write_has_landed():
     assert a.renewer_pass(a.tenure) is not None and a.held
 
 
+@pytest.mark.parametrize("check", ["hold_check", "fence"])
+async def test_a_check_stamps_before_its_request_can_wait_for_the_lock(check):
+    """The renewer may take the lock ahead of a check's worker. It must find the loop alive
+    then, or it gives the lease up under an alert whose verdict is already paid for."""
+    fake, clock = FakeLeaseIndex(), Clock()
+    a = manager(fake, clock=clock)
+    a.create()
+    clock.advance(a.stall)                              # a model call as long as the stall limit
+    confirm, passes = a._confirm, []
+
+    def renewer_first(*args):
+        passes.append(a.renewer_pass(a.tenure))         # the pass that got the lock first
+        confirm(*args)
+
+    a._confirm = renewer_first
+    await (a.hold_check() if check == "hold_check" else a.fence("nothing was delivered"))
+    assert passes != [None] and a.held
+    assert [w["released"] for w in fake.writes()] == [False] * 3
+
+
 async def test_a_stall_is_judged_only_between_requests():
     """Judged while a fence's write is still out, the stall could release the lease right behind that fence."""
     fake, clock = FakeLeaseIndex(), Clock()
@@ -679,6 +747,44 @@ async def test_a_tenure_ends_at_once_even_while_a_renewal_is_out():
     go.set()
     await asyncio.gather(renewal, ending)
     assert ended and [w["released"] for w in fake.writes()] == [False, False, True]
+
+
+async def test_nothing_renews_a_tenure_that_ended_while_its_renewal_was_out():
+    """That renewal can be refused although it landed: its answer was lost, and the replay is
+    refused because of it. Settled as if the tenure were still held, it would read the lease and
+    renew it once more after the end, while the release waits for the lock behind them."""
+    fake, _, a, _ = _pair()
+    a.create()
+    arrived, go = threading.Event(), threading.Event()
+    fake.before("PUT", lambda: (arrived.set(), go.wait(5)))
+    fake.lose_answers()                                 # the renewal lands and only its answer is lost
+    renewal = asyncio.create_task(asyncio.to_thread(a.renewer_pass, a.tenure))
+    await asyncio.to_thread(arrived.wait, 5)
+    ending = asyncio.create_task(a.end_tenure("stop"))
+    await asyncio.sleep(0)                              # the tenure has ended; its release waits for the lock
+    assert a.tenure.ended.is_set()
+    go.set()
+    await asyncio.gather(renewal, ending)
+    assert (fake.lease()["released"], fake.lease()["released_reason"]) == (True, "stop")
+    # the create, the renewal that was out, and the release: no renewal after the end
+    assert [w["released"] for w in fake.writes()] == [False, False, True]
+    asked = [(method, body.get("released")) for _, method, _, body in fake.requests]
+    # the renewal's replay is refused and left alone: the only read is the release's own
+    assert asked == [("PUT", False), ("PUT", False), ("PUT", False), ("PUT", True), ("GET", None), ("PUT", True)]
+
+
+async def test_nothing_renews_a_tenure_that_ended_while_its_lease_was_read():
+    """The end can also land while that read is out. The write on the version read comes after
+    the end then, so it is left to the release as well."""
+    fake, _, a, _ = _pair()
+    a.create()
+    fake.touch()                                        # an earlier renewal landed and its answer was lost
+    fake.before("GET", lambda: a.tenure.end("stop"))    # end_tenure lands while the renewer reads the lease
+    assert a.renewer_pass(a.tenure) is None
+    await a.end_tenure("stop")
+    assert (fake.lease()["released"], fake.lease()["released_reason"]) == (True, "stop")
+    # the create and the release: the renewal refused before the end is not written again after it
+    assert [w["released"] for w in fake.writes()] == [False, True]
 
 
 def test_no_exception_ends_the_renewer(caplog):

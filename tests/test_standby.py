@@ -156,6 +156,44 @@ async def test_its_own_unreleased_lease_is_simply_kept(tmp_path):
     await b.lease.hold_check()
 
 
+@pytest.mark.parametrize("ending", ["stall", "lapse"])
+async def test_a_takeover_whose_answer_was_lost_still_names_the_holder_before(tmp_path, ending):
+    """The next read finds this process's own lease and adopts it as "kept". The tenure's line
+    must still name the holder before, and a stall's reason must survive, because the shell
+    pages on it: that page is how a hung loop reaches a human."""
+    fake, clock = FakeLeaseIndex(), Clock()
+    a, b = _held_by(fake, clock), _standby(fake, clock, tmp_path)
+    if ending == "stall":
+        await a.end_tenure("stall")                     # host-a's loop hung, and its release landed
+    else:
+        await b.check()
+        clock.advance(300)                              # host-a stopped renewing a full TTL ago
+    fake.lose_answers(2)                                # the takeover lands; its answer and the replay's are lost
+    assert await b.check() is None
+    assert fake.lease()["token"] == b.lease.token       # it is this standby's lease all the same
+    clock.advance(10)
+    took = await b.check()                              # the next read finds it
+    assert took is not None and b.lease.held
+    assert took.previous == "host-a" and "host-a" in took.describe()
+    if ending == "stall":
+        assert took.reason == "stall" and "stall" in took.describe()   # what the shell pages on
+    else:
+        assert "300" in took.describe()
+
+
+async def test_a_create_whose_answer_was_lost_still_says_nobody_held_it(tmp_path):
+    fake, clock = FakeLeaseIndex(), Clock()
+    b = _standby(fake, clock, tmp_path)
+    b.lease.ensure_index()                              # so the lost answers are the create's, not the index's
+    fake.lose_answers(2)                                # the create lands; its answer and the replay's are lost
+    assert await b.check() is None
+    assert fake.lease()["token"] == b.lease.token       # it is this standby's lease all the same
+    clock.advance(10)
+    took = await b.check()                              # the next read finds it
+    assert took is not None and took.how == "kept" and b.lease.held
+    assert took.previous is None and "nobody held it" in took.describe()
+
+
 @pytest.mark.parametrize("outage", [
     lambda fake: fake.cut("host-b"),
     lambda fake: fake.fail(403, who="host-b"),
@@ -248,16 +286,22 @@ async def test_a_ledger_that_cannot_be_written_refuses_the_lease(tmp_path, monke
 
 
 @pytest.mark.parametrize("there_was_one", [True, False])
-async def test_losing_the_race_is_not_a_failure(tmp_path, there_was_one):
+async def test_losing_the_race_is_not_a_failure(tmp_path, caplog, there_was_one):
     fake, clock = FakeLeaseIndex(), Clock()
     b, c = _standby(fake, clock, tmp_path), manager(fake, "host-c", clock=clock)
     c.ensure_index()
     if there_was_one:
         await _held_by(fake, clock).end_tenure("stop")
+    _claim(b.history)
     fake.before("PUT", lambda: c.take_over(c.read()) if there_was_one else c.create())
     assert await b.check() is None and not b.lease.held
     assert b.report().crashed is False
     assert fake.lease()["holder"] == "host-c"
+    # The tenure rule's line is said before the write, which lost, and no line follows to
+    # correct it. So it says what was about to happen, and never that the lease was taken.
+    [line] = _levels(caplog, "WARNING")
+    assert "1 interrupted run" in line and "about to take the lease" in line
+    assert ("host-a" in line) is there_was_one
 
 
 def _index_gone_for_good(fake):
@@ -350,6 +394,26 @@ async def test_a_stop_is_honoured_between_requests(tmp_path, lease, during):
     assert fake.writes("host-b") == []
     sent = len(fake.requests)
     assert await b.check() is None and len(fake.requests) == sent
+
+
+@pytest.mark.parametrize("step, method, trouble", [
+    (f"reading the lease in {NAME}", "GET", lambda fake: fake.fail(403)),
+    (f"checking the lease index {NAME}", "PUT", _index_gone_for_good),
+])
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_a_failure_promises_a_next_read_only_while_not_stopped(tmp_path, caplog, step, method, trouble, stopped):
+    """After a stop no read follows: the standby stops and the process exits 0. So the line
+    about a step that failed then says only what failed and why."""
+    fake, clock = FakeLeaseIndex(), Clock()
+    b = _standby(fake, clock, tmp_path)
+    if stopped:
+        fake.before(method, b.stop.set)                 # the operator stops it while the request is out
+    trouble(fake)
+    assert await b.check() is None
+    [line] = _levels(caplog, "WARNING")
+    assert f"{step} failed" in line and "HTTP 403" in line
+    assert ("next read" in line) is not stopped
+    assert b.report().causes == (f"{step} (HTTP 403)",)  # noted for the report either way
 
 
 async def test_a_standby_asks_through_a_worker_thread_and_keeps_the_ledger_on_the_loops(tmp_path, monkeypatch):

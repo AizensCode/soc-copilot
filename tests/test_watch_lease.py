@@ -158,6 +158,29 @@ async def test_a_lease_lost_mid_alert_delivers_nothing_more(tmp_path, monkeypatc
     assert "host-b" in line and said in line and _levels(caplog, "ERROR") == []
 
 
+@pytest.mark.parametrize("trouble, level", [
+    (_steal, "WARNING"), (lambda fake: fake.fail(503, writes_only=True), "ERROR"),
+])
+async def test_a_fences_lease_line_carries_the_id_of_the_alert_it_stopped(tmp_path, caplog, trouble, level):
+    """The line is said outside the alert's own block, and still has to grep out with that alert."""
+    from soc_copilot.logsetup import _AlertIdFilter
+
+    caplog.handler.addFilter(_AlertIdFilter())
+    fake, _, lease, copilot, source = _bench(tmp_path, "A1")
+
+    async def strike(alert):
+        trouble(fake)
+
+    copilot.during = strike                             # the lease goes during the model call, so the first fence finds out
+    await main._watch_once(copilot, source, set(), lease=lease, **CYCLE)
+    [record] = [r for r in caplog.records if r.levelname == level]
+    assert record.alert_id == "A1"
+    caplog.clear()
+    await main._watch_once(copilot, source, set(), lease=lease, **CYCLE)    # now the check before the fetch finds out
+    [record] = [r for r in caplog.records if r.levelname == level]
+    assert record.alert_id is None                      # no alert was in flight, so the line names none
+
+
 async def test_a_lease_lost_after_the_status_write_still_sends_the_case_and_the_page(tmp_path, monkeypatch):
     """Only open alerts are fetched, so nobody else would ever send them."""
     sent = []
@@ -180,6 +203,34 @@ async def test_a_stop_asks_nothing_more_of_the_lease(tmp_path):
     for _ in range(2):                                  # the rest of this cycle, and one that begins after the stop
         await main._watch_once(copilot, source, set(), stop=stop, lease=lease, **CYCLE)
     assert copilot.investigated == ["A1"] and [len(fake.writes())] == written
+
+
+def _stop_while_the_next_check_is_out(fake, stop):
+    # The signal handler runs on the event loop, so the stop is queued there
+    # while the check's request is out, as SIGTERM would be.
+    loop = asyncio.get_running_loop()
+    fake.before("PUT", lambda: loop.call_soon_threadsafe(stop.set))
+
+
+async def test_a_stop_during_the_check_before_an_alert_starts_nothing_new(tmp_path):
+    """A hold check can take forty seconds, and a stop that lands then is still a drain. An alert
+    started after it spends a model call nobody asked for and can outlast the supervisor's grace."""
+    fake, _, lease, copilot, source = _bench(tmp_path, "A1")
+    stop = asyncio.Event()
+    _after(source, "fetch_alert_hits", lambda: _stop_while_the_next_check_is_out(fake, stop))
+    await main._watch_once(copilot, source, set(), stop=stop, lease=lease, **CYCLE)
+    assert copilot.investigated == [] and copilot.history.watch_progress("A1") is None
+    assert [c[0] for c in source.calls] == ["fetch"]
+    assert len(fake.writes()) == 3                      # the create and the two checks, and no fence
+
+
+async def test_a_stop_during_the_check_before_the_fetch_fetches_nothing(tmp_path):
+    fake, _, lease, copilot, source = _bench(tmp_path, "A1")
+    stop = asyncio.Event()
+    _stop_while_the_next_check_is_out(fake, stop)
+    await main._watch_once(copilot, source, set(), stop=stop, lease=lease, **CYCLE)
+    assert source.calls == [] and copilot.investigated == []
+    assert len(fake.writes()) == 2                      # the create and the check
 
 
 @pytest.mark.parametrize("confirmed, calls", [
@@ -563,7 +614,7 @@ async def test_a_key_that_may_not_use_the_lease_index_exits_1(monkeypatch, caplo
     assert NAME in line and "view_index_metadata" in line and "create_index" in line
 
 
-@pytest.mark.parametrize("url", ["es.test:9200", "http://es.test:port"])
+@pytest.mark.parametrize("url", ["es.test:9200", "ftp://es.test", "http://es.test:port"])
 async def test_a_mistyped_elastic_url_exits_1_with_one_line(monkeypatch, caplog, url):
     _configure(monkeypatch)
     source = _FakeSource()
@@ -677,6 +728,12 @@ async def test_bad_lease_settings_exit_before_anything_is_built(monkeypatch, cap
 class _Desk:
     """One queue, one lease index and one clock, shared by every watcher."""
 
+    # Whether run holds every loop to the end its test declared. Every test in this
+    # file does, through the fixture below. A caller that plays long random histories,
+    # in which a watcher may rightly exit 2 through its watchdog, keeps the old check,
+    # which fails only a loop that raised an Exception.
+    strict = False
+
     def __init__(self, monkeypatch, tmp_path, *alert_ids):
         _configure_webhook(monkeypatch)
         self.time, self.fake, self.folder = VirtualTime(), FakeLeaseIndex(), tmp_path
@@ -708,11 +765,21 @@ class _Desk:
         for w in self._watchers:
             loops[w.name], loops[f"{w.name} renewer"] = w.run(), w.renew()
         self.ends = await self.time.run(**loops)
-        assert [e for e in self.ends.values() if isinstance(e, Exception)] == []
+        if not self.strict:
+            assert [e for e in self.ends.values() if isinstance(e, Exception)] == []
+            return
+        # Every loop ends the way its test set up: a killed watcher cancelled, one told to
+        # exit with its exit code, and every other one, like each renewer and the script,
+        # by returning. VirtualTime hands a SystemExit back as a value, so an exit 2
+        # nobody asked for would otherwise look like a watcher that stood by to the end.
+        expected = {w.name: w.ends for w in self._watchers}
+        odd = {name: end for name, end in self.ends.items() if not _ended_as(end, expected.get(name))}
+        assert odd == {}
 
     async def kill(self, watcher):
         """The process is gone: nothing it tries on its way out reaches the cluster."""
         self.fake.cut(watcher.who)
+        watcher.ends = asyncio.CancelledError
         await self.time.kill(watcher.name)
         self.fake.heal()
 
@@ -726,6 +793,21 @@ class _Desk:
         return sorted(c[1] for w in self._watchers for c in w.source.calls if c[0] == "status")
 
 
+@pytest.fixture(autouse=True)
+def _every_loop_ends_as_declared(monkeypatch):
+    """In this file a desk's run fails any loop that ends otherwise than its test declared."""
+    monkeypatch.setattr(_Desk, "strict", True)
+
+
+def _ended_as(end, expected):
+    """Whether a loop ended as expected: None for a return, a class for a kill, an int for an exit code."""
+    if expected is None:
+        return end is None
+    if isinstance(expected, int):
+        return isinstance(end, SystemExit) and end.code == expected
+    return isinstance(end, expected)
+
+
 class _Watcher:
     """One process: its own ledger folder, lease manager, stop event and seen set."""
 
@@ -737,6 +819,7 @@ class _Watcher:
         self.source.status = desk.status
         self.lease = manager(desk.fake, who, clock=desk.time)
         self.stop, self.seen, self.over, self.began = asyncio.Event(), set(), False, []
+        self.ends = None                                # how its loop is expected to end: by returning
 
     async def _think(self, alert):
         self.began.append(self.desk.time())
@@ -784,6 +867,7 @@ async def test_one_watcher_works_the_queue_and_the_other_stays_idle(tmp_path, mo
     assert sorted(a.copilot.investigated) == desk.rows() == ["A1", "A2"] and desk.statuses() == ["d1", "d2"]
     assert sorted(desk.handed_on) == [("case", "A1"), ("case", "A2"), ("page", "A1"), ("page", "A2")]
     assert b.source.calls == [] and b.copilot.investigated == [] and desk.fake.writes("host-b") == []
+    assert desk.pages() == []                           # nothing is wrong, so nobody is paged about the desk
 
 
 async def test_a_crash_hands_the_alert_over_after_a_ttl(tmp_path, monkeypatch):
@@ -817,6 +901,7 @@ async def test_a_clean_stop_hands_over_within_ten_seconds(tmp_path, monkeypatch)
     await desk.run(script)
     assert len(a.copilot.investigated) == len(b.copilot.investigated) == 1
     assert desk.rows() == ["A1", "A2"] and 1030 <= b.began[0] <= 1040 and desk.pages() == []
+    assert [w["released_reason"] for w in desk.fake.writes("host-a") if w["released"]] == ["stop"]
 
 
 async def test_a_restart_under_its_own_name_finishes_its_interrupted_run(tmp_path, monkeypatch):
@@ -863,7 +948,7 @@ async def test_dying_right_after_a_takeover_never_revives_a_stale_run(tmp_path, 
         desk.fake.cut("host-a")
         raise SystemExit(9)
 
-    dies.lease.take_over = then_die
+    dies.lease.take_over, dies.ends = then_die, 9
 
     async def script():
         await desk.time.sleep(50)
@@ -894,11 +979,12 @@ async def test_a_hung_loop_hands_over_pages_once_and_delivers_nothing_later(tmp_
 async def test_a_stall_release_that_cannot_land_ends_in_a_lapse_without_a_page(tmp_path, monkeypatch):
     desk = _Desk(monkeypatch, tmp_path, "A1")
     a, b = desk.watcher("host-a", takes=9000), desk.watcher("host-b")
-    counts = []
+    counts, sent = [], []
 
     async def script():
-        await desk.time.sleep(3550)
+        await desk.time.sleep(3550)                     # 50 s after a renewal and 50 s before the stall limit
         counts.append(len(desk.fake.writes("host-a")))
+        sent.append(len(desk.fake.requests))
         desk.fake.fail(403, writes_only=True, who="host-a")
         await desk.time.sleep(1000)
         desk.fake.heal()
@@ -906,7 +992,9 @@ async def test_a_stall_release_that_cannot_land_ends_in_a_lapse_without_a_page(t
         counts.append(len(desk.fake.writes("host-a")))
 
     await desk.run(script)
-    assert counts[0] == counts[1]                       # given up, so never renewed again
+    assert counts[0] == counts[1]                       # nothing of host-a's landed after that
+    tries = [body["released"] for who, method, _, body in desk.fake.requests[sent[0]:] if (who, method) == ("host-a", "PUT")]
+    assert len(tries) > 2 and all(tries)                # given up: the release is tried again, and no renewal ever follows
     assert a.source.calls == [("fetch", "open")] and desk.rows() == ["A1"] and desk.pages() == []
     assert 4800 <= b.began[0] <= 4810                   # 300 s after its last renewal, 3500 s in
 
