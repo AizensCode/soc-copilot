@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import hashlib
 import logging
+import os
 import threading
 import time
 from datetime import datetime
@@ -288,28 +289,72 @@ def test_a_refused_proxy_host_names_the_proxy_settings(refusal):
     assert "ELASTIC_URL" not in message and "ELASTIC_API_KEY" not in message
 
 
-_PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+@pytest.fixture
+def no_proxy_settings(monkeypatch):
+    """Remove every variable that changes how httpx routes a request. urllib reads a name
+    that ends in _proxy in any letter case, and drops HTTP_PROXY while REQUEST_METHOD is set."""
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy") or name == "REQUEST_METHOD":
+            monkeypatch.delenv(name)
+    return monkeypatch
 
 
 @pytest.mark.parametrize("variable, url", [
     ("HTTP_PROXY", "http://es.test:9200"),
     ("HTTPS_PROXY", "https://es.test:9200"),
     ("ALL_PROXY", "http://es.test:9200"),
-])
-def test_a_real_refused_proxy_host_names_the_proxy_settings(monkeypatch, variable, url):
+    ("http_proxy", "http://es.test:9200"),
+    ("HTTP_PROXY", "http://א1.test:9200"),
+], ids=["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "lower-case http_proxy", "IDN in ELASTIC_URL"])
+def test_a_real_refused_proxy_host_names_the_proxy_settings(no_proxy_settings, variable, url):
     """A real client that takes its proxy from the environment. Python refuses the proxy's
-    host before it asks any resolver, so nothing is sent, and ELASTIC_URL's host is fine."""
-    for name in _PROXY_VARIABLES:
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.lower(), raising=False)
-    monkeypatch.setenv(variable, "http://proxy..test:3128")
+    host before it asks any resolver, so nothing is sent, and ELASTIC_URL's host is fine,
+    even an international name, which the socket layer is handed in punycode."""
+    no_proxy_settings.setenv(variable, "http://proxy..test:3128")
     with httpx.Client(timeout=1) as client:                  # trust_env, as http_client()
         with pytest.raises(LeaseError) as caught:
             LeaseIndex(url, "key", NAME, client=client).read("x")
     assert (caught.value.brief, caught.value.outage) == ("unusable proxy setting", False)
     message = str(caught.value)
+    assert "or in their lower-case forms" in message
     assert "ELASTIC_URL" not in message and "ELASTIC_API_KEY" not in message
 
+
+_LONG_A_LABEL = "xn--" + ("a" * 51 + "ß" * 6).encode("punycode").decode()   # 64 characters
+
+
+@pytest.mark.parametrize("host", [
+    "xn--idna-ea.test", "xn--zz.test", "xn--bcher-kva..example", _LONG_A_LABEL + ".test",
+], ids=["codepoint refused", "invalid A-label", "empty label", "64-character A-label"])
+def test_a_punycode_host_that_is_refused_names_the_url(host):
+    """httpx decodes a punycode part of ELASTIC_URL's host with the idna package while it
+    builds the request, and the socket layer refuses an A-label over 63 characters. Each is a
+    bad ELASTIC_URL: not a key with a stray character, not a proxy, and not a traceback."""
+    with httpx.Client(timeout=1, trust_env=False) as client:       # no proxy in between
+        with pytest.raises(LeaseError) as caught:
+            LeaseIndex(f"http://{host}:9200", "key", NAME, client=client).read("x")
+    assert (caught.value.brief, caught.value.outage) == ("unusable ELASTIC_URL", False)
+    assert "ELASTIC_URL" in str(caught.value) and "ELASTIC_API_KEY" not in str(caught.value)
+
+
+def test_an_elastic_url_with_no_host_names_the_url(no_proxy_settings):
+    """With ELASTIC_URL `http://` and a lease index named `/es..test`, the request reaches the
+    socket layer with a host Python refuses, though ELASTIC_URL itself has none. The message
+    must blame ELASTIC_URL, not a proxy that is not set."""
+    with http_client() as client:
+        with pytest.raises(LeaseError) as caught:
+            LeaseIndex("http://", "key", "/es..test", client=client).read("x")
+    assert (caught.value.brief, caught.value.outage) == ("unusable ELASTIC_URL", False)
+
+
+def test_an_elastic_url_that_does_not_encode_is_still_a_lease_error():
+    """A lone surrogate in ELASTIC_URL's path fails in a UnicodeEncodeError while httpx builds
+    the request. The check of ELASTIC_URL's host parses that URL too, and must not raise in
+    its turn: the start ends in a LeaseError, not a traceback."""
+    with httpx.Client(timeout=1, trust_env=False) as client:
+        with pytest.raises(LeaseError) as caught:
+            LeaseIndex("http://es.test:9200/\ud800", "key", NAME, client=client).read("x")
+    assert caught.value.outage is False
 
 
 @pytest.mark.parametrize("answer", [

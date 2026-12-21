@@ -386,22 +386,23 @@ class LeaseIndex:
                 outage=False,
             ) from e
         except (httpx.LocalProtocolError, UnicodeError) as e:
+            if isinstance(e, UnicodeError) and _url_host_refused(self._base_url):
+                raise self._error(
+                    f"Python will not look up the host in ELASTIC_URL ({e}), "
+                    f"so nothing was sent. Is a part of the name empty, as "
+                    f"with two dots in a row, over 63 characters, or a "
+                    f"punycode part (xn--) that does not decode?",
+                    brief="unusable ELASTIC_URL",
+                    outage=False,
+                ) from e
             if isinstance(e, UnicodeError) and _host_refused(e):
-                if not _looked_up(httpx.URL(self._base_url).host):
-                    raise self._error(
-                        f"Python will not look up the host in ELASTIC_URL ({e}), "
-                        f"so nothing was sent. Is a part of the name empty, as "
-                        f"with two dots in a row, or over 63 characters?",
-                        brief="unusable ELASTIC_URL",
-                        outage=False,
-                    ) from e
                 # ELASTIC_URL's host is fine, so the one refused was a proxy's,
                 # which httpx takes from the environment.
                 raise self._error(
                     f"Python will not look up the proxy host in HTTP_PROXY, "
-                    f"HTTPS_PROXY or ALL_PROXY ({e}), so nothing was sent. Is a "
-                    f"part of that name empty, as with two dots in a row, or "
-                    f"over 63 characters?",
+                    f"HTTPS_PROXY or ALL_PROXY, or in their lower-case forms "
+                    f"({e}), so nothing was sent. Is a part of that name "
+                    f"empty, as with two dots in a row, or over 63 characters?",
                     brief="unusable proxy setting",
                     outage=False,
                 ) from e
@@ -502,6 +503,25 @@ def _looked_up(host: str) -> bool:
     except UnicodeError:
         return False
     return True
+
+
+def _url_host_refused(url: str) -> bool:
+    """Whether httpx or Python refuses the host of this URL, which is
+    ELASTIC_URL. httpx decodes a punycode part with the idna package
+    while it builds the request, and the socket layer encodes the ASCII
+    name it is handed with Python's idna codec, so both are asked. A URL
+    with no host is refused too. A URL that does not parse at all says
+    nothing about its host here."""
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, UnicodeError):
+        return False
+    try:
+        host = parsed.raw_host.decode("ascii")
+        parsed.host                     # httpx's own decode of a punycode part
+    except UnicodeError:
+        return True
+    return not host or not _looked_up(host)
 
 
 def _elasticsearchs_404(answer: httpx.Response) -> bool:
