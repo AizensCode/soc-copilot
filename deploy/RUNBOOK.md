@@ -729,9 +729,10 @@ window rule under [The lease settings](#the-lease-settings) makes room
 for this wait. After a clean stop it finds the lease released under its
 own instance id and takes it back at once. After an exit 2 from the
 watchdog or a dead renewer, or anything else that releases with `error`,
-a Ctrl+C included, it logs `Standing by: this instance, <id>, released
-the lease on ...` and waits 20 seconds first, which is there to let a
-standby go before the watcher that was sick.
+such as a Ctrl+C to a watcher you started by hand in a terminal, it logs
+`Standing by: this instance, <id>, released the lease on ...` and waits
+20 seconds first, which is there to let a standby go before the watcher
+that was sick.
 
 Upgrades
 are: stop, pull/rebuild, start; there are no migrations — the history

@@ -267,6 +267,51 @@ def test_a_real_refused_host_names_the_url_and_not_the_key(host):
     assert "ELASTIC_URL" in str(caught.value) and "ELASTIC_API_KEY" not in str(caught.value)
 
 
+@pytest.mark.parametrize("refusal", [
+    UnicodeError("encoding with 'idna' codec failed (UnicodeError: label empty or too long)"),
+    _noted(UnicodeError("label empty or too long"), "encoding with 'idna' codec failed"),
+    UnicodeEncodeError("idna", "proxy..test", 6, 7, "label empty or too long"),
+], ids=["UnicodeError", "UnicodeError with a note", "UnicodeEncodeError"])
+def test_a_refused_proxy_host_names_the_proxy_settings(refusal):
+    """When ELASTIC_URL's own host is one Python looks up, the host it refused was a proxy's,
+    from HTTP_PROXY, HTTPS_PROXY or ALL_PROXY, and the message must not send the operator to
+    ELASTIC_URL or the key."""
+    def refuse(request):
+        raise refusal
+
+    client = httpx.Client(transport=httpx.MockTransport(refuse))
+    with pytest.raises(LeaseError) as caught:
+        LeaseIndex("http://es.test:9200", "key", NAME, client=client).read("x")
+    assert (caught.value.brief, caught.value.outage) == ("unusable proxy setting", False)
+    message = str(caught.value)
+    assert "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY" in message
+    assert "ELASTIC_URL" not in message and "ELASTIC_API_KEY" not in message
+
+
+_PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+
+
+@pytest.mark.parametrize("variable, url", [
+    ("HTTP_PROXY", "http://es.test:9200"),
+    ("HTTPS_PROXY", "https://es.test:9200"),
+    ("ALL_PROXY", "http://es.test:9200"),
+])
+def test_a_real_refused_proxy_host_names_the_proxy_settings(monkeypatch, variable, url):
+    """A real client that takes its proxy from the environment. Python refuses the proxy's
+    host before it asks any resolver, so nothing is sent, and ELASTIC_URL's host is fine."""
+    for name in _PROXY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv(variable, "http://proxy..test:3128")
+    with httpx.Client(timeout=1) as client:                  # trust_env, as http_client()
+        with pytest.raises(LeaseError) as caught:
+            LeaseIndex(url, "key", NAME, client=client).read("x")
+    assert (caught.value.brief, caught.value.outage) == ("unusable proxy setting", False)
+    message = str(caught.value)
+    assert "ELASTIC_URL" not in message and "ELASTIC_API_KEY" not in message
+
+
+
 @pytest.mark.parametrize("answer", [
     {"text": "<html>log in</html>"}, {"json": {"found": True}}, {"json": [1]},
 ])

@@ -387,11 +387,22 @@ class LeaseIndex:
             ) from e
         except (httpx.LocalProtocolError, UnicodeError) as e:
             if isinstance(e, UnicodeError) and _host_refused(e):
+                if not _looked_up(httpx.URL(self._base_url).host):
+                    raise self._error(
+                        f"Python will not look up the host in ELASTIC_URL ({e}), "
+                        f"so nothing was sent. Is a part of the name empty, as "
+                        f"with two dots in a row, or over 63 characters?",
+                        brief="unusable ELASTIC_URL",
+                        outage=False,
+                    ) from e
+                # ELASTIC_URL's host is fine, so the one refused was a proxy's,
+                # which httpx takes from the environment.
                 raise self._error(
-                    f"Python will not look up the host in ELASTIC_URL ({e}), "
-                    f"so nothing was sent. Is a part of the name empty, as "
-                    f"with two dots in a row, or over 63 characters?",
-                    brief="unusable ELASTIC_URL",
+                    f"Python will not look up the proxy host in HTTP_PROXY, "
+                    f"HTTPS_PROXY or ALL_PROXY ({e}), so nothing was sent. Is a "
+                    f"part of that name empty, as with two dots in a row, or "
+                    f"over 63 characters?",
+                    brief="unusable proxy setting",
                     outage=False,
                 ) from e
             # The request never went out, so this says nothing about the
@@ -475,11 +486,22 @@ def _host_refused(error: UnicodeError) -> bool:
     or overlong label before it asks any resolver. Its idna codec says so
     in a UnicodeEncodeError, or in a plain UnicodeError that names the
     codec in its text or, as on Python 3.12, only in a note added to it,
-    depending on the version. A key or a setting fails in a
+    depending on the version. The host is ELASTIC_URL's or a proxy's, and
+    the caller tells them apart. A key or another setting fails in a
     UnicodeEncodeError of another codec."""
     if isinstance(error, UnicodeEncodeError):
         return error.encoding == "idna"
     return any("idna" in text for text in (str(error), *getattr(error, "__notes__", ())))
+
+
+def _looked_up(host: str) -> bool:
+    """Whether Python would look this host name up: its idna codec, which
+    the socket layer runs on every name it resolves, takes it."""
+    try:
+        host.encode("idna")
+    except UnicodeError:
+        return False
+    return True
 
 
 def _elasticsearchs_404(answer: httpx.Response) -> bool:
