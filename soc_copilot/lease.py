@@ -473,12 +473,13 @@ def _asked(answer: httpx.Response) -> str:
 def _host_refused(error: UnicodeError) -> bool:
     """Whether Python refused the host name, as it does one with an empty
     or overlong label before it asks any resolver. Its idna codec says so
-    in a plain UnicodeError or in a UnicodeEncodeError, depending on the
-    version. A key or a setting fails in a UnicodeEncodeError of another
-    codec."""
+    in a UnicodeEncodeError, or in a plain UnicodeError that names the
+    codec in its text or, as on Python 3.12, only in a note added to it,
+    depending on the version. A key or a setting fails in a
+    UnicodeEncodeError of another codec."""
     if isinstance(error, UnicodeEncodeError):
         return error.encoding == "idna"
-    return "idna" in str(error)
+    return any("idna" in text for text in (str(error), *getattr(error, "__notes__", ())))
 
 
 def _elasticsearchs_404(answer: httpx.Response) -> bool:

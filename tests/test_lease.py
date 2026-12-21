@@ -229,20 +229,40 @@ def test_a_url_httpx_cannot_use_is_not_an_outage(url):
     assert "ELASTIC_URL" in str(caught.value)
 
 
+def _noted(error: Exception, note: str) -> Exception:
+    error.add_note(note)
+    return error
+
+
 @pytest.mark.parametrize("refusal", [
     UnicodeError("encoding with 'idna' codec failed (UnicodeError: label empty or too long)"),
+    _noted(UnicodeError("label empty or too long"), "encoding with 'idna' codec failed"),
     UnicodeEncodeError("idna", "es..test", 3, 4, "label empty or too long"),
-], ids=["UnicodeError", "UnicodeEncodeError"])
+], ids=["UnicodeError", "UnicodeError with a note", "UnicodeEncodeError"])
 def test_a_host_python_will_not_look_up_is_not_an_outage(refusal):
     """Python refuses a host name with an empty label, such as es..test, before it asks any
-    resolver. Its idna codec says so in a plain UnicodeError or a UnicodeEncodeError, depending
-    on the version, and neither may pass for a key with a stray character in it."""
+    resolver. Its idna codec says so in a UnicodeEncodeError, or in a plain UnicodeError that
+    names the codec in its text or, as on Python 3.12, only in a note added to it, depending
+    on the version, and none of them may pass for a key with a stray character in it."""
     def refuse(request):
         raise refusal
 
     client = httpx.Client(transport=httpx.MockTransport(refuse))
     with pytest.raises(LeaseError) as caught:
         LeaseIndex("http://es..test:9200", "key", NAME, client=client).read("x")
+    assert (caught.value.brief, caught.value.outage) == ("unusable ELASTIC_URL", False)
+    assert "ELASTIC_URL" in str(caught.value) and "ELASTIC_API_KEY" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "host", ["es..test", "a" * 64 + ".test"], ids=["empty label", "64 characters"],
+)
+def test_a_real_refused_host_names_the_url_and_not_the_key(host):
+    """The same refusal from a real client, in whatever form this Python raises it. Nothing is
+    sent and no resolver is asked: Python's idna codec refuses the name first."""
+    with httpx.Client(timeout=1, trust_env=False) as client:       # no proxy in between
+        with pytest.raises(LeaseError) as caught:
+            LeaseIndex(f"http://{host}:9200", "key", NAME, client=client).read("x")
     assert (caught.value.brief, caught.value.outage) == ("unusable ELASTIC_URL", False)
     assert "ELASTIC_URL" in str(caught.value) and "ELASTIC_API_KEY" not in str(caught.value)
 
