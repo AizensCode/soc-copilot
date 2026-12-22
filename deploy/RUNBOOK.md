@@ -514,17 +514,23 @@ the copilot does not print the value. Remove the character (most often a
 newline at the end of a key copied from a file) and restart.
 
 A line saying that `no_proxy` lists an entry "which the Anthropic client
-cannot read" names a host in the list of hosts to reach without a proxy.
-The Claude client reads that list when it is built and cannot read a
-punycode host name (one with `xn--`) or a host name with a letter outside
-ASCII, so it was not built and nothing was sent. An entry written as a URL
-is named only when the part between `://` and the next `/` holds a `*`,
-and no entry is named in a list that holds a bare `*`. The line spells
-the variable as it is set (`no_proxy`, `NO_PROXY` or another case) and
+cannot read" or "which the HTTP client cannot read" names a host in the
+list of hosts to reach without a proxy. The Claude client reads that list
+when it is built and cannot read a punycode host name (one with `xn--`) or
+a host name with a letter outside ASCII, and the HTTP client for
+Elasticsearch, Kibana, TheHive and the webhook cannot read the second
+kind, so the client was not built and nothing was sent. An entry written
+as a URL is named only when the part between `://` and the next `/` holds
+a `*`, and no entry is named in a list that holds a bare `*`. The line
+spells the variable as it is set (`no_proxy`, `NO_PROXY` or another case),
 shows a character that cannot be printed, such as a line break, as an
-escape like `\n`. Remove that entry from it wherever soc-copilot runs
+escape like `\n`, and only describes an entry with an `@` in it, which can
+hold a password. Remove that entry from it wherever soc-copilot runs
 (`.env`, a compose `environment:` entry, a systemd `Environment=` line or
-the shell) and restart.
+the shell) and restart. Any other proxy value the clients cannot read,
+such as a raw `/` in a password in `HTTPS_PROXY`, stops soc-copilot with
+one line that names the error and the settings that are set, and none of
+their values. Check each of them in those same places and restart.
 
 **The history files are the copilot's memory.** Losing them loses
 prior-sighting context, dedup anchors, the scorecard's evidence, and

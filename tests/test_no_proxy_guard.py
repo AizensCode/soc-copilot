@@ -1,5 +1,6 @@
-"""A no_proxy entry the Claude client cannot read is named in one line
-(no API, no network).
+"""A client that cannot be built because of a no_proxy entry or a proxy value
+gives one line that names the setting and no part of its value (no API, and
+no network beyond a loopback port that refuses).
 
 anthropic 2.20.0 turns each no_proxy host name into a pattern and hands it to
 httpx2 2.18.1, which refuses a punycode name (one with xn--) or a name with a
@@ -7,14 +8,22 @@ letter outside ASCII while the client is being built. Building a client opens
 no connection, the keys are made up, and the stand-in errors quote the key
 and the proxy URL, so a message that passed one on would show them.
 
+That client, and the plain httpx client httpio builds for a request, refuse
+other values while they are built too, such as a raw "/" in a proxy password
+or a proxy scheme they do not know, and their errors can quote part of the
+value. The values here hold the marker MADEUPKEY in every part that could.
+
     uv run pytest tests/test_no_proxy_guard.py -v
 """
+import contextlib
 import dataclasses
 import json
 import logging
 import os
+import socket
 import traceback
 
+import anthropic
 import httpx
 import idna
 import pytest
@@ -48,10 +57,61 @@ def sentence(variable: str, entry: str, kind: str) -> str:
     )
 
 
+# What the lines say when they name the settings, or describe an entry
+# instead of quoting it. Written out here, not built by the code under test.
+ALL_NINE = (
+    "ANTHROPIC_BASE_URL, HTTPS_PROXY, https_proxy, HTTP_PROXY, http_proxy, "
+    "ALL_PROXY, all_proxy, NO_PROXY and no_proxy"
+)
+ALL_EIGHT = (
+    "HTTPS_PROXY, https_proxy, HTTP_PROXY, http_proxy, ALL_PROXY, all_proxy, "
+    "NO_PROXY and no_proxy"
+)
+WITH_A_USER = "an entry written as a URL with a user name"
+BARE_WITH_A_USER = "an entry with a user name"
+
+
+def unread(error_class: str, names: str) -> str:
+    """The line make_client gives when no entry is named."""
+    return (
+        "A setting the Anthropic client reads holds a value it cannot read "
+        f"({error_class}), so the Claude client could not be built. Check "
+        f"{names} where soc-copilot runs."
+    )
+
+
+def unread_request(error_class: str, names: str) -> str:
+    """The same line from httpio, whose client reads no ANTHROPIC_BASE_URL."""
+    return (
+        "A setting the HTTP client reads holds a value it cannot read "
+        f"({error_class}), so the request was not sent. Check {names} where "
+        "soc-copilot runs."
+    )
+
+
+def described(variable: str, what: str) -> str:
+    """Task 1's line for an entry it describes instead of quoting."""
+    return (
+        f"{variable} lists {what}, which the Anthropic client cannot read, so "
+        "the Claude client could not be built. Remove that entry from "
+        f"{variable} where soc-copilot runs."
+    )
+
+
+def request_sentence(variable: str, what: str) -> str:
+    """Task 1's line from httpio, where the request was not sent."""
+    return (
+        f"{variable} lists {what}, which the HTTP client cannot read, so the "
+        "request was not sent. Remove that entry from "
+        f"{variable} where soc-copilot runs."
+    )
+
+
 @pytest.fixture(autouse=True)
 def _environment(monkeypatch, tmp_path):
     """The same start on any machine: no proxy variable from the runner, an
-    empty HOME, no profile or base URL for the SDK, and a made-up key."""
+    empty HOME, no profile or base URL for the SDK, and a made-up key. A
+    request that httpio retries does so at once."""
     for name in list(os.environ):
         if name.lower() in PROXY_VARIABLES:
             monkeypatch.delenv(name)
@@ -62,6 +122,7 @@ def _environment(monkeypatch, tmp_path):
         claude_client, "settings",
         dataclasses.replace(claude_client.settings, ANTHROPIC_KEY=KEY),
     )
+    monkeypatch.setattr(httpio, "BACKOFF_SECONDS", 0)
 
 
 # --- the helper ---------------------------------------------------------------
@@ -284,27 +345,74 @@ def test_make_client_shows_the_entry_escaped(
     assert str(caught.value) == sentence(variable, shown_as, kind)
 
 
+REFUSAL_CLASSES = {"idna": "InvalidCodepoint", "httpx2": "InvalidURL", "httpx": "InvalidURL"}
+
+
 @pytest.mark.parametrize("refusal", list(REFUSALS))
-@pytest.mark.parametrize("no_proxy", [
-    None, "localhost,127.0.0.1,.example.com",
+@pytest.mark.parametrize("no_proxy, names", [
+    (None, ALL_NINE), ("localhost,127.0.0.1,.example.com", "no_proxy"),
 ], ids=["unset", "clean"])
-def test_make_client_lets_the_error_out_unchanged_without_a_suspect_entry(
-    monkeypatch, refusal, no_proxy
+def test_make_client_blames_no_entry_without_a_suspect_one(
+    monkeypatch, refusal, no_proxy, names
 ):
+    """With no entry to name, the line names none: it gives the error's class
+    and the settings that are set, or all of them when none is. The error
+    quoted the key, and nothing of it is shown."""
     if no_proxy is not None:
         monkeypatch.setenv("no_proxy", no_proxy)
-    raised = _refuse(monkeypatch, REFUSALS[refusal])
-    with pytest.raises(Exception) as caught:
+    _refuse(monkeypatch, REFUSALS[refusal])
+    with pytest.raises(RuntimeError) as caught:
+        make_client()
+    error = caught.value
+    assert str(error) == unread(REFUSAL_CLASSES[refusal], names)
+    assert error.__cause__ is None and error.__suppress_context__
+    assert "MADEUPKEY" not in shown(error)
+
+
+# Set in the reverse of the order a line names them, and one of them to "".
+OUT_OF_ORDER = [
+    ("no_proxy", "MADEUPKEY.example"),
+    ("ALL_PROXY", PROXY),
+    ("HTTP_PROXY", ""),
+    ("http_proxy", PROXY),
+    ("HTTPS_PROXY", PROXY),
+    ("ANTHROPIC_BASE_URL", "http://MADEUPKEY.example"),
+]
+
+
+def test_make_client_names_the_settings_that_are_set_in_a_fixed_order(monkeypatch):
+    for variable, value in OUT_OF_ORDER:
+        monkeypatch.setenv(variable, value)
+    _refuse(monkeypatch, _httpx_invalid_url)
+    with pytest.raises(RuntimeError) as caught:
+        make_client()
+    assert str(caught.value) == unread(
+        "InvalidURL", "ANTHROPIC_BASE_URL, HTTPS_PROXY, http_proxy, ALL_PROXY and no_proxy"
+    )
+    assert "MADEUPKEY" not in shown(caught.value)
+
+
+def test_make_client_lets_another_value_error_out(monkeypatch):
+    """A ValueError that is not a UnicodeError, in other words than those for
+    an unknown proxy scheme, says nothing of a setting's value."""
+    monkeypatch.setenv("no_proxy", PUNY)
+    raised = _refuse(monkeypatch, ValueError)
+    with pytest.raises(ValueError) as caught:
         make_client()
     assert caught.value is raised[0]
 
 
-def test_make_client_lets_another_value_error_out(monkeypatch):
-    """A ValueError that is not a UnicodeError stands in for an error such as
-    anthropic's CredentialsError, which no no_proxy entry explains."""
-    monkeypatch.setenv("no_proxy", PUNY)
-    raised = _refuse(monkeypatch, ValueError)
+def test_make_client_takes_the_scheme_words_only_at_the_start(monkeypatch):
+    raised = _refuse(monkeypatch, lambda text: ValueError(f"{text}: Unknown scheme for proxy URL"))
     with pytest.raises(ValueError) as caught:
+        make_client()
+    assert caught.value is raised[0]
+
+
+def test_make_client_lets_a_credentials_error_out(monkeypatch):
+    monkeypatch.setenv("no_proxy", PUNY)
+    raised = _refuse(monkeypatch, anthropic.CredentialsError)
+    with pytest.raises(anthropic.CredentialsError) as caught:
         make_client()
     assert caught.value is raised[0]
 
@@ -329,12 +437,260 @@ def test_the_real_client_builds_or_names_no_proxy(monkeypatch, value, entry):
 
 def test_a_bad_base_url_is_not_blamed_on_a_list_holding_a_star(monkeypatch):
     """No stand-in. The client reads no entry of a list that holds "*", so the
-    error ANTHROPIC_BASE_URL causes comes out as it was."""
-    httpx2 = pytest.importorskip("httpx2")
+    error ANTHROPIC_BASE_URL causes gets the line that names the settings,
+    with no entry and nothing of the URL."""
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:notaport")
     monkeypatch.setenv("no_proxy", f"*,{PUNY}")
-    with pytest.raises(httpx2.InvalidURL):
+    with pytest.raises(RuntimeError) as caught:
         make_client()
+    error = caught.value
+    assert str(error) == unread("InvalidURL", "ANTHROPIC_BASE_URL and no_proxy")
+    assert error.__cause__ is None and error.__suppress_context__
+    assert "notaport" not in shown(error)
+
+
+# --- the real clients and values they cannot read -----------------------------
+
+# A raw "/" in a password ends the URL's authority there, so both clients read
+# the password's head as a port and quote it. Both halves hold the marker.
+SLASHED_PROXY = "http://MADEUPKEYUSER:MADEUPKEYHEAD/MADEUPKEYTAIL@127.0.0.1:9"
+# A scheme neither client knows. Their ValueError quotes the user name.
+FTP_PROXY = "ftp://MADEUPKEYUSER:MADEUPKEYPASS@127.0.0.1:9"
+# An entry both clients read, set beside the one they refuse, so a line that
+# quoted the whole list would show the marker.
+READ = "MADEUPKEY.example"
+# URL entries with a user name and a "*" between :// and the next "/". The
+# Anthropic client refuses both and plain httpx only the second.
+USER_URL_PUNY = "http://MADEUPKEYUSER:MADEUPKEYPASS@*.xn--bcher-kva.example"
+USER_URL_ACCENTED = "http://MADEUPKEYUSER:MADEUPKEYPASS@*.b\u00fccher.example"
+# The same user part with no scheme. Both clients build with it, so it is
+# named only when another setting makes the build fail first.
+USER_BARE_PUNY = "MADEUPKEYUSER:MADEUPKEYPASS@xn--bcher-kva.example"
+USER_BARE_ACCENTED = "MADEUPKEYUSER:MADEUPKEYPASS@b\u00fccher.example"
+
+
+@pytest.mark.parametrize("environment, line", [
+    ([("no_proxy", READ), ("HTTPS_PROXY", SLASHED_PROXY)],
+     unread("InvalidURL", "HTTPS_PROXY and no_proxy")),
+    ([("no_proxy", f"{READ},fd00::/8")], unread("InvalidURL", "no_proxy")),
+    ([("NO_PROXY", f"{READ},[::1]")], unread("InvalidURL", "NO_PROXY")),
+    ([("no_proxy", f"{READ},10.0.0.1/33")], unread("InvalidURL", "no_proxy")),
+    ([("https_proxy", FTP_PROXY)], unread("ValueError", "https_proxy")),
+    ([("no_proxy", f"{READ},http://corp\u200b.example")], unread("InvalidURL", "no_proxy")),
+    ([("no_proxy", f"{READ},http://1.2.3.4/xn--")], unread("InvalidURL", "no_proxy")),
+    ([("no_proxy", USER_URL_PUNY)], described("no_proxy", WITH_A_USER)),
+    ([("No_Proxy", USER_URL_ACCENTED)], described("No_Proxy", WITH_A_USER)),
+    ([("no_proxy", USER_BARE_PUNY), ("HTTPS_PROXY", SLASHED_PROXY)],
+     described("no_proxy", BARE_WITH_A_USER)),
+], ids=[
+    "slash-in-a-proxy-password", "ipv6-range", "ipv6-in-brackets", "ipv4-prefix-33",
+    "ftp-proxy", "url-with-a-zero-width-space", "url-of-an-ip-with-xn-path",
+    "url-with-a-user-punycode", "url-with-a-user-outside-ascii", "user-without-a-scheme",
+])
+def test_the_real_client_gives_one_line_and_no_value(monkeypatch, environment, line):
+    """No stand-in. The line names the error's class and the settings that are
+    set, in a fixed order, or Task 1's entry; an entry with a user name in it
+    is described and never quoted. The error's own text quoted the password's
+    head, the user name or the entry."""
+    for variable, value in environment:
+        monkeypatch.setenv(variable, value)
+    with pytest.raises(RuntimeError) as caught:
+        make_client()
+    error = caught.value
+    assert str(error) == line
+    assert error.__cause__ is None and error.__suppress_context__
+    assert "MADEUPKEY" not in shown(error)
+
+
+def test_the_real_client_builds_with_a_url_entry_only_plain_httpx_refuses(monkeypatch):
+    monkeypatch.setenv("no_proxy", f"{READ},http://xn--x.example")
+    assert isinstance(make_client(), claude_client.CappedRetryAnthropic)
+
+
+# --- httpio's own clients -----------------------------------------------------
+
+TRANSPORTS = ["sync", "async"]
+
+
+async def _send(transport: str, url: str = "http://127.0.0.1:9/", **kwargs) -> httpx.Response:
+    """One GET through httpio's sync or async transport."""
+    if transport == "sync":
+        return httpio.request_sync("GET", url, timeout=2.0, **kwargs)
+    return await httpio.request("GET", url, timeout=2.0, **kwargs)
+
+
+@pytest.fixture
+def refused():
+    """A loopback URL whose port is bound and never listened on, so a
+    connection to it is refused at once."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}/"
+
+
+def _refuse_builds(monkeypatch, error: Exception) -> None:
+    """Building a plain httpx client, sync or async, raises `error`."""
+    def build(**kwargs):
+        raise error
+
+    monkeypatch.setattr(httpx, "Client", build)
+    monkeypatch.setattr(httpx, "AsyncClient", build)
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+@pytest.mark.parametrize("environment, line", [
+    ([("no_proxy", READ), ("HTTPS_PROXY", SLASHED_PROXY)],
+     unread_request("InvalidURL", "HTTPS_PROXY and no_proxy")),
+    ([("no_proxy", f"{READ},fd00::/8")], unread_request("InvalidURL", "no_proxy")),
+    ([("NO_PROXY", f"{READ},[::1]")], unread_request("InvalidURL", "NO_PROXY")),
+    ([("https_proxy", FTP_PROXY)], unread_request("ValueError", "https_proxy")),
+    ([("no_proxy", f"{READ},http://corp\u200b.example")],
+     unread_request("InvalidURL", "no_proxy")),
+    ([("no_proxy", f"{READ},http://xn--x.example")], unread_request("IDNAError", "no_proxy")),
+    ([("no_proxy", f"{PUNY},fd00::/8")], unread_request("InvalidURL", "no_proxy")),
+    ([("ANTHROPIC_BASE_URL", "http://MADEUPKEY.example"), ("no_proxy", f"{READ},[::1]")],
+     unread_request("InvalidURL", "no_proxy")),
+    ([("no_proxy", f"{READ},{ACCENTED}")],
+     request_sentence("no_proxy", f"'{ACCENTED}', {ACCENTED_KIND}")),
+    ([("NO_PROXY", f"{READ},corp\u200b.example")],
+     request_sentence("NO_PROXY", f"'corp\\u200b.example', {ACCENTED_KIND}")),
+    ([("no_proxy", USER_URL_ACCENTED)], request_sentence("no_proxy", WITH_A_USER)),
+    ([("no_proxy", USER_BARE_ACCENTED), ("HTTPS_PROXY", SLASHED_PROXY)],
+     request_sentence("no_proxy", BARE_WITH_A_USER)),
+], ids=[
+    "slash-in-a-proxy-password", "ipv6-range", "ipv6-in-brackets", "ftp-proxy",
+    "url-with-a-zero-width-space", "url-with-a-bad-a-label", "punycode-beside-a-range",
+    "base-url-not-named", "outside-ascii", "zero-width-space", "url-with-a-user",
+    "user-without-a-scheme",
+])
+async def test_a_request_gives_one_line_and_no_value(
+    monkeypatch, transport, environment, line
+):
+    """No stand-in. Plain httpx reads punycode entries, so only an entry with
+    a letter outside ASCII is named, and it reads no ANTHROPIC_BASE_URL. The
+    error's own text quoted the password's head, the user name or the entry."""
+    for variable, value in environment:
+        monkeypatch.setenv(variable, value)
+    with pytest.raises(RuntimeError) as caught:
+        await _send(transport)
+    error = caught.value
+    assert str(error) == line
+    assert error.__cause__ is None and error.__suppress_context__
+    assert "MADEUPKEY" not in shown(error)
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+@pytest.mark.parametrize("entry", [
+    PUNY, "10.0.0.1/33", "http://1.2.3.4/xn--",
+], ids=["punycode", "ipv4-prefix-33", "url-of-an-ip-with-xn-path"])
+async def test_a_request_goes_out_with_an_entry_plain_httpx_reads(
+    monkeypatch, refused, transport, entry
+):
+    """The Anthropic client refuses these and plain httpx builds with them:
+    the request goes out, and the closed loopback port refuses it."""
+    monkeypatch.setenv("no_proxy", f"{READ},{entry}")
+    with pytest.raises(httpx.ConnectError):
+        await _send(transport, refused)
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_a_request_names_the_settings_that_are_set_in_a_fixed_order(
+    monkeypatch, transport
+):
+    for variable, value in OUT_OF_ORDER:
+        monkeypatch.setenv(variable, value)
+    _refuse_builds(monkeypatch, httpx.InvalidURL(PROXY))
+    with pytest.raises(RuntimeError) as caught:
+        await _send(transport)
+    assert str(caught.value) == unread_request(
+        "InvalidURL", "HTTPS_PROXY, http_proxy, ALL_PROXY and no_proxy"
+    )
+    assert "MADEUPKEY" not in shown(caught.value)
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_a_request_names_all_its_settings_when_none_of_them_is_set(
+    monkeypatch, transport
+):
+    """ANTHROPIC_BASE_URL is set, but this client does not read it."""
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://MADEUPKEY.example")
+    _refuse_builds(monkeypatch, UnicodeError(PROXY))
+    with pytest.raises(RuntimeError) as caught:
+        await _send(transport)
+    assert str(caught.value) == unread_request("UnicodeError", ALL_EIGHT)
+    assert "MADEUPKEY" not in shown(caught.value)
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+@pytest.mark.parametrize("words", [
+    "MADEUPKEY", "MADEUPKEY: Unknown scheme for proxy URL",
+], ids=["other-words", "the-scheme-words-later"])
+async def test_a_request_lets_another_value_error_out(monkeypatch, transport, words):
+    monkeypatch.setenv("no_proxy", ACCENTED)
+    error = ValueError(words)
+    _refuse_builds(monkeypatch, error)
+    with pytest.raises(ValueError) as caught:
+        await _send(transport)
+    assert caught.value is error
+
+
+def _answer(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={"ok": True})
+
+
+@contextlib.asynccontextmanager
+async def _injected(transport: str, handler):
+    """A client its owner built on a mock transport, closed afterwards."""
+    if transport == "sync":
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            yield client
+    else:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            yield client
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_an_injected_client_is_used_as_it_is(monkeypatch, transport):
+    """Its owner built it, before the setting went bad here: the request builds
+    no client of its own and reads no setting."""
+    async with _injected(transport, _answer) as client:
+        monkeypatch.setenv("HTTPS_PROXY", SLASHED_PROXY)
+        _refuse_builds(monkeypatch, httpx.InvalidURL("a client was built"))
+        response = await _send(transport, client=client)
+    assert response.json() == {"ok": True}
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+@pytest.mark.parametrize("error_class", [UnicodeError, httpx.InvalidURL])
+async def test_an_error_from_an_injected_client_comes_out_as_it_is(
+    monkeypatch, transport, error_class
+):
+    monkeypatch.setenv("no_proxy", ACCENTED)
+    error = error_class("MADEUPKEY")
+
+    def refuse(request):
+        raise error
+
+    async with _injected(transport, refuse) as client:
+        with pytest.raises(error_class) as caught:
+            await _send(transport, client=client)
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+@pytest.mark.parametrize("url, headers, error_class", [
+    ("http://127.0.0.1:notaport/", {}, httpx.InvalidURL),
+    ("http://127.0.0.1:9/", {"Authorization": "ApiKey b\u00fccher"}, UnicodeEncodeError),
+], ids=["url-httpx-refuses", "header-outside-ascii"])
+async def test_an_error_after_the_build_comes_out_as_it_is(
+    transport, url, headers, error_class
+):
+    """Only the build is guarded. httpx refuses these while it makes the
+    request, before anything is sent, and the callers that turn such an error
+    into their own words (a key outside ASCII names ELASTIC_API_KEY) still
+    get it."""
+    with pytest.raises(error_class):
+        await _send(transport, url, headers=headers)
 
 
 # --- through the CLI ----------------------------------------------------------
@@ -422,3 +778,42 @@ def test_a_line_break_in_the_entry_stays_on_one_line(monkeypatch, capsys, tmp_pa
         + sentence("no_proxy", PUNY + "\\nINFO forged line", PUNY_KIND)
     ]
     assert "Traceback" not in out + err
+
+
+def test_a_proxy_password_with_a_raw_slash_stops_a_watch_in_one_line(
+    monkeypatch, capsys, tmp_path
+):
+    """The real client and the real parser: --watch builds the Claude client
+    before it sends anything."""
+    _settings_for_a_start(monkeypatch, tmp_path)
+    monkeypatch.setenv("HTTPS_PROXY", SLASHED_PROXY)
+    code, out, err = _start(monkeypatch, capsys, ["--watch"])
+    assert code == 1
+    assert err.splitlines() == [
+        "Configuration error: " + unread("InvalidURL", "HTTPS_PROXY")
+    ]
+    assert "Traceback" not in out + err
+    assert "MADEUPKEY" not in out + err
+
+
+@pytest.mark.parametrize("argv", [
+    ["--memory-status"], ["--ask", ALERT["alert_id"]], ["--digest"],
+], ids=["memory-status", "ask", "digest"])
+def test_shared_memory_with_an_entry_httpx_refuses_stops_in_one_line(
+    monkeypatch, capsys, tmp_path, argv
+):
+    """These commands open the shared memory before any Claude client is
+    built, so httpio's own client is the first to read no_proxy."""
+    _settings_for_a_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(config_mod, "settings", dataclasses.replace(
+        config_mod.settings, HISTORY_BACKEND="elastic",
+    ))
+    monkeypatch.setenv("no_proxy", f"{READ},{ACCENTED}")
+    code, out, err = _start(monkeypatch, capsys, argv)
+    assert code == 1
+    assert err.splitlines() == [
+        "Configuration error: "
+        + request_sentence("no_proxy", f"'{ACCENTED}', {ACCENTED_KIND}")
+    ]
+    assert "Traceback" not in out + err
+    assert "MADEUPKEY" not in out + err

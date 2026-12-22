@@ -61,23 +61,19 @@ def make_client() -> CappedRetryAnthropic:
         raise RuntimeError(unusable)
     try:
         return CappedRetryAnthropic(api_key=settings.ANTHROPIC_KEY)
-    except (UnicodeError, httpx.InvalidURL, *_HTTPX2_INVALID_URL):
+    except (ValueError, httpx.InvalidURL, *_HTTPX2_INVALID_URL) as error:
         # anthropic 2.20.0 puts a "*" in front of a no_proxy host name
         # (anthropic/_utils/_httpx.py:61-62), and httpx2 2.18.1 parses the
         # pattern while the client is built (httpx2/_client.py:1524): idna
         # refuses a "*" in front of an xn-- name, and one in front of a name
         # with a letter outside ASCII is an InvalidURL. Neither error says
-        # which setting to fix.
-        found = httpio.no_proxy_entry(punycode=True)
-        if found is None:
+        # which setting to fix. A proxy URL, ANTHROPIC_BASE_URL or another
+        # no_proxy entry can fail the build too, and that error can quote
+        # part of the value: a raw "/" in a proxy password puts the head of
+        # the password in an InvalidURL, and the ValueError for a scheme the
+        # client does not know quotes the user name. (UnicodeError, which
+        # idna raises, is a ValueError; any other ValueError goes out.)
+        line = httpio.build_refusal(error, anthropic=True)
+        if line is None:
             raise
-        variable, entry = found
-        kind = (
-            "a punycode name (one with xn--)" if entry.isascii()
-            else "a name with a letter outside ASCII"
-        )
-        raise RuntimeError(
-            f"{variable} lists '{httpio.printable(entry)}', {kind}, which the "
-            "Anthropic client cannot read, so the Claude client could not be "
-            f"built. Remove that entry from {variable} where soc-copilot runs."
-        ) from None
+        raise RuntimeError(line) from None

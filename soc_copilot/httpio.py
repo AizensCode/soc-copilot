@@ -33,6 +33,9 @@ The policy, deliberately small:
 
 Callers keep their own error translation: this module raises the same
 httpx exceptions single-shot code did, just after the policy is spent.
+The exception is a client it cannot build because a setting holds a value
+httpx cannot read: that is a RuntimeError with `build_refusal`'s line,
+because httpx's own error can quote a proxy's password.
 
 There are two transports, async and sync, because the copilot has two
 kinds of caller: the investigation path is async, and the history store
@@ -111,7 +114,8 @@ async def request(
     client, which also bypasses `timeout` (the injected client's own
     config wins, matching the previous per-channel behavior).
     Raises httpx.HTTPStatusError on a non-2xx final answer, or the
-    underlying httpx error when transport fails past the policy.
+    underlying httpx error when transport fails past the policy. A client
+    it cannot build is a RuntimeError, as the module docstring says.
     """
 
     async def attempt(c: httpx.AsyncClient) -> httpx.Response:
@@ -128,7 +132,7 @@ async def request(
 
     if client is not None:
         return await attempt(client)
-    async with httpx.AsyncClient(timeout=timeout) as owned:
+    async with _owned(httpx.AsyncClient, timeout) as owned:
         return await attempt(owned)
 
 
@@ -162,8 +166,23 @@ def request_sync(
 
     if client is not None:
         return attempt(client)
-    with httpx.Client(timeout=timeout) as owned:
+    with _owned(httpx.Client, timeout) as owned:
         return attempt(owned)
+
+
+def _owned(
+    client_class: type[httpx.Client] | type[httpx.AsyncClient], timeout: float
+) -> httpx.Client | httpx.AsyncClient:
+    """A client for one call, built here so that only the build is guarded:
+    the caller enters it, and its request attempts raise as they always did.
+    A setting the client cannot read becomes `build_refusal`'s line."""
+    try:
+        return client_class(timeout=timeout)
+    except (ValueError, httpx.InvalidURL) as error:  # a UnicodeError is a ValueError
+        line = build_refusal(error, anthropic=False)
+        if line is None:
+            raise
+        raise RuntimeError(line) from None
 
 
 # --- a value no header can carry -----------------------------------------------
@@ -243,8 +262,10 @@ def printable(text: str) -> str:
 
 
 def no_proxy_entry(*, punycode: bool) -> tuple[str, str] | None:
-    """The variable and the first entry of the no_proxy list that an HTTP
-    client may refuse while it is being built, or None.
+    """The variable and the first entry of the no_proxy list that this helper
+    judges a client may refuse while it is being built, or None. An entry it
+    does not judge, such as a URL entry with no "*", can still make the build
+    fail, and the helper then gives another entry or None.
 
     The list is getproxies()'s "no" key, which anthropic's reader and plain
     httpx's both read, so of no_proxy and NO_PROXY it is the one they use.
@@ -276,3 +297,80 @@ def no_proxy_entry(*, punycode: bool) -> tuple[str, str] | None:
                 return spellings[0], entry
             return "no_proxy", entry
     return None
+
+
+# --- a client that cannot be built --------------------------------------------
+
+# The settings a client reads while it is being built, in the order a line
+# names them. Only the Anthropic client reads the first.
+BUILD_SETTINGS = (
+    "ANTHROPIC_BASE_URL",
+    "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+    "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+)
+
+# How httpx and httpx2 both begin the ValueError for a proxy URL whose scheme
+# they do not know. The rest of it quotes the URL, user name and all.
+UNKNOWN_PROXY_SCHEME = "Unknown scheme for proxy URL"
+
+
+def build_refusal(error: Exception, *, anthropic: bool) -> str | None:
+    """The one line for a client that could not be built because a setting it
+    reads holds a value it cannot read, or None when `error` is another
+    failure, which is then to go out as it is.
+
+    `error` is what building the client raised: a UnicodeError, an InvalidURL
+    of httpx or httpx2, or a ValueError, of which only the one for a proxy
+    URL with an unknown scheme counts. `anthropic` is True for the Claude
+    client, which also reads ANTHROPIC_BASE_URL and refuses a punycode
+    no_proxy entry, and False for the plain httpx client that `request` and
+    `request_sync` build.
+
+    The line names the variable and the entry `no_proxy_entry` gives. It
+    quotes the entry through `printable`, unless the entry holds an "@",
+    which can come before a password: then it says what the entry is and
+    quotes none of it. Without such an entry the line names the error's class
+    and each setting that is set, or all of them when none is. It never holds
+    any other part of a value: the error's own text can quote a password.
+    """
+    if (
+        isinstance(error, ValueError)
+        and not isinstance(error, UnicodeError)
+        and not str(error).startswith(UNKNOWN_PROXY_SCHEME)
+    ):
+        return None
+    if anthropic:
+        reader, outcome = "the Anthropic client", "the Claude client could not be built"
+        settings = BUILD_SETTINGS
+    else:
+        reader, outcome = "the HTTP client", "the request was not sent"
+        settings = BUILD_SETTINGS[1:]
+    found = no_proxy_entry(punycode=anthropic)
+    if found is not None:
+        variable, entry = found
+        return (
+            f"{variable} lists {_shown_entry(entry)}, which {reader} cannot "
+            f"read, so {outcome}. Remove that entry from {variable} where "
+            "soc-copilot runs."
+        )
+    named = [name for name in settings if os.environ.get(name)] or list(settings)
+    listed = named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
+    return (
+        f"A setting {reader} reads holds a value it cannot read "
+        f"({type(error).__name__}), so {outcome}. Check {listed} where "
+        "soc-copilot runs."
+    )
+
+
+def _shown_entry(entry: str) -> str:
+    """A no_proxy entry as a line shows it: quoted, with its kind, or, when
+    it holds an "@", described without any part of it."""
+    if "@" in entry:
+        if "://" in entry:
+            return "an entry written as a URL with a user name"
+        return "an entry with a user name"
+    kind = (
+        "a punycode name (one with xn--)" if entry.isascii()
+        else "a name with a letter outside ASCII"
+    )
+    return f"'{printable(entry)}', {kind}"
