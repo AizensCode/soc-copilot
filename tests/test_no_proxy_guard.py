@@ -112,11 +112,13 @@ def test_a_clean_list_gives_none(monkeypatch, value, punycode):
     assert httpio.no_proxy_entry(punycode=punycode) is None
 
 
-@pytest.mark.parametrize("value", [f"*,{PUNY}", f"{ACCENTED},*"], ids=["star-first", "star-last"])
+@pytest.mark.parametrize("value", [
+    f"*,{PUNY}", f"{ACCENTED},*", f"localhost, * ,{PUNY}", f"{ACCENTED},\t*",
+], ids=["star-first", "star-last", "star-in-spaces", "star-after-a-tab"])
 @pytest.mark.parametrize("punycode", [True, False])
 def test_a_star_anywhere_gives_none(monkeypatch, value, punycode):
-    """Both readers ignore the whole list when one of its entries is "*", so
-    the client reads none of them."""
+    """Both readers strip each entry and ignore the whole list when one of
+    them is "*", so the client reads none of them."""
     monkeypatch.setenv("no_proxy", value)
     assert httpio.no_proxy_entry(punycode=punycode) is None
 
@@ -128,16 +130,17 @@ def test_a_star_anywhere_gives_none(monkeypatch, value, punycode):
     ("http://*." + PUNY, "http://*." + PUNY, None),
     ("http://*." + ACCENTED, "http://*." + ACCENTED, "http://*." + ACCENTED),
     (f"http://{PUNY},{ACCENTED}", ACCENTED, ACCENTED),
+    ("socks5://" + PUNY, None, None),
 ], ids=[
     "punycode", "outside-ascii", "star-in-path", "star-in-host",
-    "outside-ascii-star-in-host", "url-then-name",
+    "outside-ascii-star-in-host", "url-then-name", "another-scheme",
 ])
-def test_a_url_entry_counts_only_when_its_host_holds_a_star(
+def test_a_url_entry_counts_only_with_a_star_between_its_scheme_and_the_next_slash(
     monkeypatch, value, with_punycode, without_punycode
 ):
     """Both readers use an entry with :// in it as it is, without the "*"
-    they put in front of a host name, and the client reads such a host
-    unless it holds a "*" of its own."""
+    they put in front of a host name. The helper names such an entry, of
+    any scheme, only when the part between :// and the next / holds a "*"."""
     monkeypatch.setenv("no_proxy", value)
     for punycode, entry in ((True, with_punycode), (False, without_punycode)):
         expected = None if entry is None else ("no_proxy", entry)
@@ -176,8 +179,8 @@ def test_the_helper_names_a_later_spelling_whose_value_httpx_reads(monkeypatch):
 @pytest.mark.parametrize("text, shown_as", [
     (PUNY + "\nINFO forged line", PUNY + "\\nINFO forged line"),
     (PUNY + "\x1b[2J", PUNY + "\\x1b[2J"),
-    ("corp​.example", "corp\\u200b.example"),
-    ("﻿localhost", "\\ufefflocalhost"),
+    ("corp\u200b.example", "corp\\u200b.example"),
+    ("\ufefflocalhost", "\\ufefflocalhost"),
     ("\udcff" + PUNY, "\\udcff" + PUNY),
     ("local\xa0host", "local\\xa0host"),
     ("local\thost", "local\\thost"),
@@ -265,7 +268,7 @@ def test_make_client_never_quotes_a_proxy_url(monkeypatch, refusal):
 
 @pytest.mark.parametrize("variable, entry, shown_as, kind", [
     ("no_proxy", PUNY + "\nINFO forged line", PUNY + "\\nINFO forged line", PUNY_KIND),
-    ("NO_PROXY", "corp​.example", "corp\\u200b.example", ACCENTED_KIND),
+    ("NO_PROXY", "corp\u200b.example", "corp\\u200b.example", ACCENTED_KIND),
     ("no_proxy", "xn--o'neil.example", "xn--o'neil.example", PUNY_KIND),
 ], ids=["newline", "zero-width-space", "quote"])
 def test_make_client_shows_the_entry_escaped(

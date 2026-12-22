@@ -236,8 +236,9 @@ def printable(text: str) -> str:
     """`text` with each character that str.isprintable() refuses written as
     repr() writes it, and every other character left as it is. A line break
     then shows as a backslash and an n, so it cannot split a log line or
-    forge the next one, and an invisible character such as a zero-width
-    space shows as its code."""
+    forge the next one, and a zero-width space or a byte order mark shows
+    as its code. Python counts some characters that show nothing, such as
+    U+3164 and U+2800, as printable, so those stay as they are."""
     return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
 
 
@@ -251,8 +252,8 @@ def no_proxy_entry(*, punycode: bool) -> tuple[str, str] | None:
     They put a "*" in front of a host name, and the client then refuses the
     name when it has a letter outside ASCII or, with `punycode`, xn-- in
     upper or lower case (the Anthropic client refuses those, plain httpx
-    does not). An entry with :// in it is used as it is, so it counts only
-    when its host holds a "*" of its own.
+    does not). An entry with :// in it is used as it is, and counts only
+    when the part between :// and the next / holds a "*".
 
     The variable is spelled as in os.environ, and is no_proxy when no
     variable holds that list.

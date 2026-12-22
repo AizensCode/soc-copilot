@@ -67,8 +67,7 @@ def make_client() -> CappedRetryAnthropic:
         # pattern while the client is built (httpx2/_client.py:1524): idna
         # refuses a "*" in front of an xn-- name, and one in front of a name
         # with a letter outside ASCII is an InvalidURL. Neither error says
-        # which setting to fix. The helper names only an entry whose pattern
-        # holds a "*".
+        # which setting to fix.
         found = httpio.no_proxy_entry(punycode=True)
         if found is None:
             raise
