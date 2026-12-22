@@ -1603,7 +1603,16 @@ async def _watch_once(
                 log.warning("Draining for shutdown: skipping this poll cycle.")
                 return report
         hits = await source.fetch_alert_hits(limit=10, status="open")
-        fresh = [(d, a) for d, a in hits if d not in seen]
+        # The seen-set keeps a stale read of a completed alert out, but it
+        # would keep a re-opened one out too. A source that tracks document
+        # versions can tell the two apart; one that cannot keeps the plain
+        # seen-set rule.
+        reopened_of = getattr(source, "reopened", None)
+        reopened = {
+            d for d, _ in hits
+            if d in seen and reopened_of is not None and reopened_of(d)
+        }
+        fresh = [(d, a) for d, a in hits if d not in seen or d in reopened]
         prioritized = _prioritize(copilot, fresh)
         for worked_ahead, (doc_id, alert, why) in enumerate(prioritized):
             # The drain point: a stop landing mid-alert lets THAT alert
@@ -1635,6 +1644,12 @@ async def _watch_once(
             # id in JSON mode, so one alert's story greps out of the night.
             with alert_context(alert.alert_id):
                 in_flight = alert.alert_id
+                if doc_id in reopened:
+                    log.info(
+                        "%s was re-opened in Elastic after this watcher "
+                        "completed it, so it is investigated again.",
+                        alert.alert_id,
+                    )
                 log.info(
                     "\n=== %s — %s [priority: %s] ===",
                     alert.alert_id, alert.title, why,
@@ -2252,7 +2267,9 @@ async def _run_watch(args: argparse.Namespace) -> None:
     investigate each, push the result, acknowledge the alert in Elastic
     (which removes it from the next poll — acknowledgement IS the dedupe;
     the per-session seen-set is a second guard for the window where a
-    status write hasn't taken effect). A failed alert is logged and
+    status write hasn't taken effect; a document version newer than the
+    watcher's own status write marks a re-open, which the seen-set lets
+    through). A failed alert is logged and
     retried on a later cycle rather than killing the loop.
 
     Dedupe survives a restart too, but not by remembering doc ids. The
