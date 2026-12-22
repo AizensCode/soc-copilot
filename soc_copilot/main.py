@@ -839,6 +839,12 @@ async def _maybe_notify(
         log.info("Notified webhook (%s)", reason)
     except RuntimeError as e:
         log.warning("Webhook notification failed: %s", e)
+    except Exception as e:
+        # By now the alert is acknowledged and recorded as completed, so a
+        # failure that escaped here would be logged as the alert's own and
+        # promise a retry that never comes. Only the class is named: the
+        # text of an error that is not our own may quote the URL.
+        log.warning("Webhook notification failed: %s", type(e).__name__)
 
 
 def positive_int(what: str):
@@ -2260,12 +2266,18 @@ _FIXED_REASONS = frozenset({
     "Relative URLs cannot have a path starting with '//'",
     "Relative URLs cannot have a path starting with ':'",
 })
+# The names httpx 0.29.0 can put in a component slot: the keys its urlparse
+# validates (httpx/_urlparse.py:140-149).
+_COMPONENT_NAME = "(?:scheme|authority|path|query|fragment|userinfo|host|port)"
 _FIXED_COMPONENT = re.compile(
-    r"URL component '[A-Za-z_]+' too long|Invalid URL component '[A-Za-z_]+'"
+    f"URL component '{_COMPONENT_NAME}' too long"
+    f"|Invalid URL component '{_COMPONENT_NAME}'"
 )
-# One control character and where it sits: the two shapes of httpx 0.29.0.
+# Every slot takes only those names, here and above, because an open slot
+# would pass whole a later httpx message that puts something else there,
+# such as part of the value.
 _CONTROL_CHARACTER = re.compile(
-    r"Invalid non-printable ASCII character in URL(?: [A-Za-z_]+ component)?,"
+    f"Invalid non-printable ASCII character in URL(?: {_COMPONENT_NAME} component)?,"
     r" '(?:\\t|\\n|\\r|\\x[0-9a-f]{2})' at position [0-9]+\."
 )
 
@@ -2400,12 +2412,22 @@ async def _run_watch(args: argparse.Namespace) -> None:
 
         reason = None
         try:
-            httpx.URL(settings.WEBHOOK_URL)
+            port = httpx.URL(settings.WEBHOOK_URL).port
         except httpx.InvalidURL as e:
             reason = _webhook_url_reason(e, settings.WEBHOOK_URL)
+        except UnicodeError:
+            # A byte that is not UTF-8 reaches Python as a lone surrogate,
+            # and httpx fails to encode it with a UnicodeEncodeError, not
+            # an InvalidURL.
+            reason = "it holds a byte that is not valid UTF-8", ""
+        else:
+            # httpx accepts any integer as the port, and at page time the
+            # connect raises OverflowError for one outside this range.
+            if port is not None and not 0 <= port <= 65535:
+                reason = "its port is outside 0 to 65535", ""
         if reason:
-            # Outside the except block, so the SystemExit has no
-            # __context__ holding the InvalidURL, which quotes the value.
+            # Outside the except blocks, so the SystemExit has no
+            # __context__ holding the error: an InvalidURL quotes the value.
             log.error(
                 "WEBHOOK_URL is not a usable URL (%s). Its value is not "
                 "shown, because a webhook URL holds its own secret.%s",

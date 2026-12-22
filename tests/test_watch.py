@@ -9,7 +9,9 @@ the infinite loop, and a sleep.
 
     uv run pytest tests/test_watch.py -v
 """
+import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 
 import httpx
@@ -349,6 +351,111 @@ async def test_thehive_outage_neither_aborts_the_alert_nor_eats_the_page(
     assert "unreachable" in caplog.text             # and says what happened
     assert len(paged) == 1                          # the page still went out
     assert seen == {"d1"}                           # the alert completed
+
+
+M = "MADEUPKEY"
+
+
+def _page_raises(monkeypatch, error: BaseException) -> None:
+    """The real _maybe_notify and WebhookClient, a made-up WEBHOOK_URL with
+    the marker in its user name, password, path and query, and a post()
+    that raises `error`."""
+    from types import SimpleNamespace
+
+    from soc_copilot import notify as notify_mod
+
+    url = f"https://{M}USER:{M}PASS@hooks.example.invalid/services/{M}PATH?sig={M}QUERY"
+    monkeypatch.setattr(notify_mod, "settings", SimpleNamespace(WEBHOOK_URL=url))
+
+    async def post(self, payload):
+        raise error
+
+    monkeypatch.setattr(notify_mod.WebhookClient, "post", post)
+
+
+def _warnings(caplog) -> list[tuple[int, str]]:
+    return [
+        (r.levelno, r.getMessage())
+        for r in caplog.records if r.levelno >= logging.WARNING
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error", "name"),
+    [
+        (OverflowError("connect(): port must be 0-65535."), "OverflowError"),
+        (ExceptionGroup("unhandled errors in a TaskGroup",
+                        [OverflowError("connect(): port must be 0-65535.")]),
+         "ExceptionGroup"),
+        (ValueError(f"no hook at {M}SECRET"), "ValueError"),
+    ],
+    ids=["overflow", "exception-group", "value-error-with-marker"],
+)
+async def test_a_page_failure_that_is_no_runtimeerror_names_only_its_class(
+    monkeypatch, caplog, error, name
+):
+    caplog.set_level(logging.DEBUG)
+    _page_raises(monkeypatch, error)
+
+    await main._maybe_notify(_alert("A1"), _escalating_inv("A1"), True)
+
+    assert _warnings(caplog) == [
+        (logging.WARNING, f"Webhook notification failed: {name}")
+    ]
+    assert M not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+async def test_a_runtimeerror_page_failure_keeps_its_line(monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    _page_raises(
+        monkeypatch, RuntimeError("Webhook returned HTTP 500: upstream boom")
+    )
+
+    await main._maybe_notify(_alert("A1"), _escalating_inv("A1"), True)
+
+    assert _warnings(caplog) == [(
+        logging.WARNING,
+        "Webhook notification failed: Webhook returned HTTP 500: upstream boom",
+    )]
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, asyncio.CancelledError])
+async def test_a_page_stopped_by_ctrl_c_or_a_cancel_is_not_swallowed(
+    monkeypatch, error
+):
+    _page_raises(monkeypatch, error())
+    with pytest.raises(error):
+        await main._maybe_notify(_alert("A1"), _escalating_inv("A1"), True)
+
+
+async def test_a_page_that_raises_does_not_fail_its_acknowledged_alert(
+    tmp_path, monkeypatch, caplog
+):
+    """By the page, the alert is acknowledged, in `seen` and recorded as
+    completed, so it will not come back: a FAILED line would promise a
+    retry that never happens, and a cycle whose every alert pages would
+    count as sick (docs/design/autonomy.md: a webhook outage leaves the
+    investigation and its acknowledgement untouched)."""
+    caplog.set_level(logging.DEBUG)
+    _page_raises(monkeypatch, OverflowError("connect(): port must be 0-65535."))
+    copilot = _FakeCopilot(tmp_path, {"A1": _escalating_inv("A1")})
+    source = _FakeSource(hits=[("d1", _alert("A1"))])
+    seen: set[str] = set()
+
+    report = await _watch_once(
+        copilot, source, seen,
+        agentic=False, tiered=False, auto_close=True,
+        notify=True, case=False, dedup_window=None,
+    )
+
+    assert source.status == {"d1": "acknowledged"}
+    assert seen == {"d1"}
+    assert copilot.history.watch_progress("A1")["phase"] == "completed"
+    assert (report.worked, report.failed, report.failed_ids) == (1, 0, set())
+    assert report.sick is False
+    assert "FAILED" not in caplog.text
+    assert "Webhook notification failed: OverflowError" in caplog.text
 
 
 async def test_acknowledgement_not_the_seen_set_ends_the_work(tmp_path):
