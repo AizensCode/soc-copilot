@@ -516,11 +516,15 @@ newline at the end of a key copied from a file) and restart.
 A line saying that `no_proxy` lists an entry "which the Anthropic client
 cannot read" names a host in the list of hosts to reach without a proxy.
 The Claude client reads that list when it is built and cannot read a
-punycode name (one with `xn--`) or a name with a letter outside ASCII, so
-it was not built and nothing was sent. The line spells the variable as it
-is set: `no_proxy`, `NO_PROXY` or another case. Remove that entry from it
-wherever soc-copilot runs (`.env`, a compose `environment:` entry, a
-systemd `Environment=` line or the shell) and restart.
+punycode host name (one with `xn--`) or a host name with a letter outside
+ASCII, so it was not built and nothing was sent. It takes an entry written
+as a URL as it is, so such an entry is named only when its host holds a
+`*`, and it reads no entry of a list that holds a bare `*`. The line spells
+the variable as it is set (`no_proxy`, `NO_PROXY` or another case) and
+shows a character that cannot be printed, such as a line break, as an
+escape like `\n`. Remove that entry from it wherever soc-copilot runs
+(`.env`, a compose `environment:` entry, a systemd `Environment=` line or
+the shell) and restart.
 
 **The history files are the copilot's memory.** Losing them loses
 prior-sighting context, dedup anchors, the scorecard's evidence, and

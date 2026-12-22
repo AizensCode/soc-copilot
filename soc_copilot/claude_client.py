@@ -62,11 +62,13 @@ def make_client() -> CappedRetryAnthropic:
     try:
         return CappedRetryAnthropic(api_key=settings.ANTHROPIC_KEY)
     except (UnicodeError, httpx.InvalidURL, *_HTTPX2_INVALID_URL):
-        # anthropic 2.20.0 makes each no_proxy host a pattern "all://*<host>"
-        # (anthropic/_utils/_httpx.py:62) that httpx2 2.18.1 parses while the
-        # client is built (httpx2/_client.py:1524). idna refuses the "*" in
-        # front of an xn-- name and a letter outside ASCII is an InvalidURL,
-        # and neither error says which setting to fix.
+        # anthropic 2.20.0 puts a "*" in front of a no_proxy host name
+        # (anthropic/_utils/_httpx.py:61-62), and httpx2 2.18.1 parses the
+        # pattern while the client is built (httpx2/_client.py:1524): idna
+        # refuses a "*" in front of an xn-- name, and one in front of a name
+        # with a letter outside ASCII is an InvalidURL. Neither error says
+        # which setting to fix. The helper names only an entry whose pattern
+        # holds a "*".
         found = httpio.no_proxy_entry(punycode=True)
         if found is None:
             raise
@@ -76,7 +78,7 @@ def make_client() -> CappedRetryAnthropic:
             else "a name with a letter outside ASCII"
         )
         raise RuntimeError(
-            f"{variable} lists '{entry}', {kind}, which the Anthropic client "
-            "cannot read, so the Claude client could not be built. Remove "
-            f"that entry from {variable} where soc-copilot runs."
+            f"{variable} lists '{httpio.printable(entry)}', {kind}, which the "
+            "Anthropic client cannot read, so the Claude client could not be "
+            f"built. Remove that entry from {variable} where soc-copilot runs."
         ) from None

@@ -232,20 +232,40 @@ def tool_refusal(error: Exception, setting: str, key: str | None) -> str:
 # --- a no_proxy entry a client cannot read -------------------------------------
 
 
+def printable(text: str) -> str:
+    """`text` with each character that str.isprintable() refuses written as
+    repr() writes it, and every other character left as it is. A line break
+    then shows as a backslash and an n, so it cannot split a log line or
+    forge the next one, and an invisible character such as a zero-width
+    space shows as its code."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
 def no_proxy_entry(*, punycode: bool) -> tuple[str, str] | None:
     """The variable and the first entry of the no_proxy list that an HTTP
     client may refuse while it is being built, or None.
 
-    The list is the one httpx and httpx2 read, getproxies()'s "no" key, so of
-    no_proxy and NO_PROXY it is the one they use. Each client turns an entry
-    into a pattern and refuses a name with a letter outside ASCII; with
-    `punycode`, an entry with xn-- in it, in upper or lower case, counts too:
-    the Anthropic client refuses those and plain httpx does not. The variable
-    is spelled as in os.environ, and is no_proxy when no variable holds that
-    list.
+    The list is getproxies()'s "no" key, which anthropic's reader and plain
+    httpx's both read, so of no_proxy and NO_PROXY it is the one they use.
+    They ignore the whole list when an entry is "*", so then none counts.
+    They put a "*" in front of a host name, and the client then refuses the
+    name when it has a letter outside ASCII or, with `punycode`, xn-- in
+    upper or lower case (the Anthropic client refuses those, plain httpx
+    does not). An entry with :// in it is used as it is, so it counts only
+    when its host holds a "*" of its own.
+
+    The variable is spelled as in os.environ, and is no_proxy when no
+    variable holds that list.
     """
     value = getproxies().get("no", "")
-    for entry in (part.strip() for part in value.split(",")):
+    entries = [part.strip() for part in value.split(",")]
+    if "*" in entries:
+        return None
+    for entry in entries:
+        if "://" in entry:
+            host = entry.split("://", 1)[1].split("/", 1)[0]
+            if "*" not in host:
+                continue
         if not entry.isascii() or (punycode and "xn--" in entry.lower()):
             spellings = [
                 name for name in os.environ

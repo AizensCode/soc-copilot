@@ -1,7 +1,7 @@
 """A no_proxy entry the Claude client cannot read is named in one line
 (no API, no network).
 
-anthropic 2.20.0 turns every no_proxy host into a pattern and hands it to
+anthropic 2.20.0 turns each no_proxy host name into a pattern and hands it to
 httpx2 2.18.1, which refuses a punycode name (one with xn--) or a name with a
 letter outside ASCII while the client is being built. Building a client opens
 no connection, the keys are made up, and the stand-in errors quote the key
@@ -97,10 +97,51 @@ def test_without_punycode_only_a_letter_outside_ascii_counts(monkeypatch):
     assert httpio.no_proxy_entry(punycode=True) == ("no_proxy", PUNY)
 
 
+CLEAN = (
+    "localhost,127.0.0.1,::1,10.0.0.0/8,.example.com,*.example.com,"
+    "example.com:8080,http://example.com"
+)
+
+
+@pytest.mark.parametrize("value", [CLEAN + ",*", CLEAN], ids=["with-star", "without-star"])
 @pytest.mark.parametrize("punycode", [True, False])
-def test_a_clean_list_gives_none(monkeypatch, punycode):
-    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1,.example.com")
+def test_a_clean_list_gives_none(monkeypatch, value, punycode):
+    """The list without the "*" is there because a "*" hides every entry,
+    one the helper flagged by mistake included."""
+    monkeypatch.setenv("no_proxy", value)
     assert httpio.no_proxy_entry(punycode=punycode) is None
+
+
+@pytest.mark.parametrize("value", [f"*,{PUNY}", f"{ACCENTED},*"], ids=["star-first", "star-last"])
+@pytest.mark.parametrize("punycode", [True, False])
+def test_a_star_anywhere_gives_none(monkeypatch, value, punycode):
+    """Both readers ignore the whole list when one of its entries is "*", so
+    the client reads none of them."""
+    monkeypatch.setenv("no_proxy", value)
+    assert httpio.no_proxy_entry(punycode=punycode) is None
+
+
+@pytest.mark.parametrize("value, with_punycode, without_punycode", [
+    ("http://" + PUNY, None, None),
+    ("http://" + ACCENTED, None, None),
+    ("http://" + PUNY + "/*", None, None),
+    ("http://*." + PUNY, "http://*." + PUNY, None),
+    ("http://*." + ACCENTED, "http://*." + ACCENTED, "http://*." + ACCENTED),
+    (f"http://{PUNY},{ACCENTED}", ACCENTED, ACCENTED),
+], ids=[
+    "punycode", "outside-ascii", "star-in-path", "star-in-host",
+    "outside-ascii-star-in-host", "url-then-name",
+])
+def test_a_url_entry_counts_only_when_its_host_holds_a_star(
+    monkeypatch, value, with_punycode, without_punycode
+):
+    """Both readers use an entry with :// in it as it is, without the "*"
+    they put in front of a host name, and the client reads such a host
+    unless it holds a "*" of its own."""
+    monkeypatch.setenv("no_proxy", value)
+    for punycode, entry in ((True, with_punycode), (False, without_punycode)):
+        expected = None if entry is None else ("no_proxy", entry)
+        assert httpio.no_proxy_entry(punycode=punycode) == expected, f"punycode={punycode}"
 
 
 @pytest.mark.parametrize("punycode", [True, False])
@@ -127,6 +168,33 @@ def test_the_helper_names_a_later_spelling_whose_value_httpx_reads(monkeypatch):
     monkeypatch.setenv("no_proxy", "localhost")
     monkeypatch.setenv("NO_proxy", PUNY)
     assert httpio.no_proxy_entry(punycode=True) == ("NO_proxy", PUNY)
+
+
+# --- how an entry is shown ----------------------------------------------------
+
+
+@pytest.mark.parametrize("text, shown_as", [
+    (PUNY + "\nINFO forged line", PUNY + "\\nINFO forged line"),
+    (PUNY + "\x1b[2J", PUNY + "\\x1b[2J"),
+    ("corp​.example", "corp\\u200b.example"),
+    ("﻿localhost", "\\ufefflocalhost"),
+    ("\udcff" + PUNY, "\\udcff" + PUNY),
+    ("local\xa0host", "local\\xa0host"),
+    ("local\thost", "local\\thost"),
+], ids=["newline", "escape", "zero-width-space", "bom", "surrogate", "nbsp", "tab"])
+def test_printable_escapes_what_cannot_be_printed(text, shown_as):
+    assert httpio.printable(text) == shown_as
+
+
+@pytest.mark.parametrize("text", [
+    ACCENTED, PUNY, PUNY.upper() + ":8080", "." + PUNY, "o'neil.example",
+    "back\\slash.example", "",
+], ids=[
+    "outside-ascii", "punycode", "upper-case-port", "leading-dot", "quote",
+    "backslash", "empty",
+])
+def test_printable_keeps_what_can_be_printed(text):
+    assert httpio.printable(text) == text
 
 
 # --- the guard in make_client -------------------------------------------------
@@ -195,6 +263,24 @@ def test_make_client_never_quotes_a_proxy_url(monkeypatch, refusal):
     assert "MADEUPKEY-proxy" not in shown(caught.value)
 
 
+@pytest.mark.parametrize("variable, entry, shown_as, kind", [
+    ("no_proxy", PUNY + "\nINFO forged line", PUNY + "\\nINFO forged line", PUNY_KIND),
+    ("NO_PROXY", "corp​.example", "corp\\u200b.example", ACCENTED_KIND),
+    ("no_proxy", "xn--o'neil.example", "xn--o'neil.example", PUNY_KIND),
+], ids=["newline", "zero-width-space", "quote"])
+def test_make_client_shows_the_entry_escaped(
+    monkeypatch, variable, entry, shown_as, kind
+):
+    """The kind comes from the entry itself, and only its display is escaped:
+    a zero-width space is a character outside ASCII even when it is shown as
+    \\u200b."""
+    monkeypatch.setenv(variable, f"localhost,{entry}")
+    _refuse(monkeypatch, _invalid_codepoint)
+    with pytest.raises(RuntimeError) as caught:
+        make_client()
+    assert str(caught.value) == sentence(variable, shown_as, kind)
+
+
 @pytest.mark.parametrize("refusal", list(REFUSALS))
 @pytest.mark.parametrize("no_proxy", [
     None, "localhost,127.0.0.1,.example.com",
@@ -220,17 +306,32 @@ def test_make_client_lets_another_value_error_out(monkeypatch):
     assert caught.value is raised[0]
 
 
-def test_the_real_client_builds_or_names_no_proxy(monkeypatch):
-    """No stand-in. Today the build fails and the guard names the variable; an
+@pytest.mark.parametrize("value, entry", [
+    (PUNY, PUNY),
+    (ACCENTED, ACCENTED),
+    (f"http://{PUNY},{ACCENTED}", ACCENTED),
+], ids=["punycode", "outside-ascii", "url-then-name"])
+def test_the_real_client_builds_or_names_no_proxy(monkeypatch, value, entry):
+    """No stand-in. Today the build fails and the guard names the entry; an
     anthropic or httpx2 that reads the entry builds the client instead, and
     this stays green then. Any other outcome fails."""
-    monkeypatch.setenv("no_proxy", PUNY)
+    monkeypatch.setenv("no_proxy", value)
     try:
         client = make_client()
     except RuntimeError as error:
-        assert str(error).startswith(f"no_proxy lists '{PUNY}', ")
+        assert str(error).startswith(f"no_proxy lists '{entry}', ")
     else:
         assert isinstance(client, claude_client.CappedRetryAnthropic)
+
+
+def test_a_bad_base_url_is_not_blamed_on_a_list_holding_a_star(monkeypatch):
+    """No stand-in. The client reads no entry of a list that holds "*", so the
+    error ANTHROPIC_BASE_URL causes comes out as it was."""
+    httpx2 = pytest.importorskip("httpx2")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:notaport")
+    monkeypatch.setenv("no_proxy", f"*,{PUNY}")
+    with pytest.raises(httpx2.InvalidURL):
+        make_client()
 
 
 # --- through the CLI ----------------------------------------------------------
@@ -267,7 +368,7 @@ def _settings_for_a_start(monkeypatch, tmp_path):
 
 
 def _start(monkeypatch, capsys, argv):
-    """Run `soc-copilot <argv>` through cli(); its exit code and all it printed."""
+    """Run `soc-copilot <argv>` through cli(); its exit code, stdout and stderr."""
     logger = logging.getLogger("soc_copilot")
     saved_handlers, saved_level = list(logger.handlers), logger.level
     monkeypatch.setattr(main_mod.sys, "argv", ["soc-copilot", *argv])
@@ -278,7 +379,7 @@ def _start(monkeypatch, capsys, argv):
         logger.handlers = saved_handlers
         logger.setLevel(saved_level)
     printed = capsys.readouterr()
-    return exited.value.code, printed.out + printed.err
+    return exited.value.code, printed.out, printed.err
 
 
 @pytest.mark.parametrize("command", ["ask", "watch", "one-shot"])
@@ -295,10 +396,26 @@ def test_a_start_prints_one_configuration_line(
         "watch": ["--watch"],
         "one-shot": [str(alert)],
     }[command]
-    code, printed = _start(monkeypatch, capsys, argv)
+    code, out, err = _start(monkeypatch, capsys, argv)
+    printed = out + err
     assert code == 1
     lines = [line for line in printed.splitlines() if "Configuration error" in line]
     assert len(lines) == 1
     assert f"no_proxy lists '{PUNY}'" in lines[0]
     assert "Traceback" not in printed
     assert "MADEUPKEY" not in printed
+
+
+def test_a_line_break_in_the_entry_stays_on_one_line(monkeypatch, capsys, tmp_path):
+    """In text mode a raw line break would end the line and start one that
+    reads like a log line of its own."""
+    _settings_for_a_start(monkeypatch, tmp_path)
+    monkeypatch.setenv("no_proxy", f"localhost,{PUNY}\nINFO forged line")
+    _refuse(monkeypatch, _invalid_codepoint)
+    code, out, err = _start(monkeypatch, capsys, ["--watch"])
+    assert code == 1
+    assert err.splitlines() == [
+        "Configuration error: "
+        + sentence("no_proxy", PUNY + "\\nINFO forged line", PUNY_KIND)
+    ]
+    assert "Traceback" not in out + err
