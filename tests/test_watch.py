@@ -12,6 +12,7 @@ the infinite loop, and a sleep.
 import asyncio
 import json
 import logging
+import os
 from datetime import datetime, timezone
 
 import httpx
@@ -349,6 +350,11 @@ async def test_thehive_outage_neither_aborts_the_alert_nor_eats_the_page(
 
     assert "Case creation failed" in caplog.text    # warned, not raised
     assert "unreachable" in caplog.text             # and says what happened
+    assert _warnings(caplog) == [(                  # in today's words, exactly
+        logging.WARNING,
+        "Case creation failed: TheHive was unreachable creating an alert "
+        "for A1: connection refused",
+    )]
     assert len(paged) == 1                          # the page still went out
     assert seen == {"d1"}                           # the alert completed
 
@@ -456,6 +462,150 @@ async def test_a_page_that_raises_does_not_fail_its_acknowledged_alert(
     assert report.sick is False
     assert "FAILED" not in caplog.text
     assert "Webhook notification failed: OverflowError" in caplog.text
+
+
+def _no_proxy_settings(monkeypatch) -> None:
+    """Remove every variable that changes where httpx sends a request, as
+    test_lease does, so a real transport goes only where its URL says."""
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy") or name == "REQUEST_METHOD":
+            monkeypatch.delenv(name)
+
+
+async def _html_sign_in_page(method, url, **kwargs):
+    """A 200 that is not JSON, such as a sign-in page in front of TheHive."""
+    return httpx.Response(
+        200, text=f"<html><body>Sign in to {M}PORTAL</body></html>",
+        request=httpx.Request(method, url),
+    )
+
+
+async def _not_found_in_base64(method, url, **kwargs):
+    """A 404 labelled with a codec that turns bytes into bytes, so reading
+    its text raises inside create_alert's handler for HTTP errors."""
+    response = httpx.Response(
+        404, headers={"content-type": "text/plain; charset=base64"},
+        content=f"no such route {M}BODY".encode(),
+        request=httpx.Request(method, url),
+    )
+    response.raise_for_status()
+
+
+async def _port_out_of_range(method, url, **kwargs):
+    """What the real connect raises for a THEHIVE_URL port above 65535."""
+    raise ExceptionGroup(
+        "unhandled errors in a TaskGroup",
+        [OverflowError("connect(): port must be 0-65535.")],
+    )
+
+
+def _thehive_answers(monkeypatch, answer, url="https://thehive.test:9000"):
+    """TheHive configured with made-up values, each request to it recorded
+    and answered by `answer` (None keeps the real transport), and a webhook
+    that records each page instead of sending it. Returns both records.
+
+    The fakes hold no assert: an AssertionError raised in one would be
+    caught by the case step and pass for the base64 case's own class."""
+    from types import SimpleNamespace
+
+    from soc_copilot import casemgmt as casemgmt_mod
+    from soc_copilot import httpio
+
+    _no_proxy_settings(monkeypatch)
+    monkeypatch.setattr(
+        casemgmt_mod,
+        "settings",
+        SimpleNamespace(
+            THEHIVE_URL=url,
+            THEHIVE_API_KEY=f"{M}THEHIVEKEY",
+            THEHIVE_ORGANISATION=None,
+        ),
+    )
+    answer = answer or httpio.request
+    sent: list[tuple[str, str]] = []
+
+    async def request(method, target, **kwargs):
+        sent.append((method, target))
+        return await answer(method, target, **kwargs)
+
+    paged: list[dict] = []
+
+    class _FakeWebhook:
+        def __init__(self, *a, **k):
+            pass
+
+        async def post(self, payload):
+            paged.append(payload)
+
+    monkeypatch.setattr(httpio, "request", request)
+    monkeypatch.setattr("soc_copilot.notify.WebhookClient", _FakeWebhook)
+    return sent, paged
+
+
+@pytest.mark.parametrize(
+    ("answer", "url", "name"),
+    [
+        (_html_sign_in_page, "https://thehive.test:9000", "JSONDecodeError"),
+        (_not_found_in_base64, "https://thehive.test:9000", "AssertionError"),
+        (_port_out_of_range, "https://thehive.test:9000", "ExceptionGroup"),
+        (None, "https://127.0.0.1:70000", "ExceptionGroup"),
+    ],
+    ids=[
+        "html-200", "base64-404", "connect-exception-group",
+        "real-transport-port-70000",
+    ],
+)
+async def test_a_case_failure_that_is_no_runtimeerror_does_not_fail_its_acknowledged_alert(
+    tmp_path, monkeypatch, caplog, answer, url, name
+):
+    """create_alert turns HTTP errors into RuntimeError, and these get past
+    it. By the case step the alert is acknowledged, in `seen` and recorded
+    as completed, so an error that escaped would be logged FAILED with a
+    retry that never comes, take the page after it down, and count the
+    cycle as sick (docs/design/autonomy.md: --case is never fatal).
+
+    The last case keeps the real transport. 127.0.0.1 needs no lookup, and
+    the socket call refuses port 70000 while it reads the address, before
+    any connect. With the proxy variables removed, nothing leaves loopback.
+    """
+    caplog.set_level(logging.DEBUG)
+    sent, paged = _thehive_answers(monkeypatch, answer, url)
+    copilot = _FakeCopilot(tmp_path, {"A1": _escalating_inv("A1")})
+    source = _FakeSource(hits=[("d1", _alert("A1"))])
+    seen: set[str] = set()
+
+    report = await _watch_once(
+        copilot, source, seen,
+        agentic=False, tiered=False, auto_close=True,
+        notify=True, case=True, dedup_window=None,
+    )
+
+    assert sent == [("POST", f"{url}/api/v1/alert")]
+    assert source.status == {"d1": "acknowledged"}
+    assert seen == {"d1"}
+    assert copilot.history.watch_progress("A1")["phase"] == "completed"
+    assert (report.worked, report.failed) == (1, 0)
+    assert report.sick is False
+    assert len(paged) == 1
+    assert "FAILED" not in caplog.text
+    assert _warnings(caplog) == [
+        (logging.WARNING, f"Case creation failed: {name}")
+    ]
+    # Lower case too: httpx lowercases a host, and an error can quote one.
+    assert M.lower() not in caplog.text.lower()
+    assert "Traceback" not in caplog.text
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, asyncio.CancelledError])
+async def test_a_case_stopped_by_ctrl_c_or_a_cancel_is_not_swallowed(
+    monkeypatch, error
+):
+    async def stopped(method, url, **kwargs):
+        raise error()
+
+    _thehive_answers(monkeypatch, stopped)
+    with pytest.raises(error):
+        await main._maybe_open_case(_alert("A1"), _escalating_inv("A1"), True)
 
 
 async def test_acknowledgement_not_the_seen_set_ends_the_work(tmp_path):

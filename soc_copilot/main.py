@@ -791,6 +791,14 @@ async def _maybe_open_case(
     except RuntimeError as e:
         log.warning("Case creation failed: %s", e)
         return None
+    except Exception as e:
+        # In --watch the alert is acknowledged and recorded as completed by
+        # now, so an error that escaped here would be logged as the alert's
+        # own, promise a retry that never comes and lose the page after it.
+        # Only the class is named: the text of an error that is not our own
+        # may quote THEHIVE_URL or what TheHive sent back.
+        log.warning("Case creation failed: %s", type(e).__name__)
+        return None
     log.info("Opened TheHive alert %s (%s)", case_id, reason)
     if store is not None:
         # The provenance write is what lets a future ruling on this alert
@@ -800,11 +808,21 @@ async def _maybe_open_case(
         # alert's later ruling reporting as no-local-record, not a crash.
         try:
             store.record_created_alert(alert.alert_id, case_id)
-        except OSError as e:
+        except (OSError, RuntimeError) as e:
+            # A local ledger fails with OSError, and a shared one
+            # (HISTORY_BACKEND=elastic) with our own RuntimeError.
             log.warning(
                 "Opened alert %s but failed to record its provenance (%s); "
                 "a later ruling on %s may not sync.",
                 case_id, e, alert.alert_id,
+            )
+        except Exception as e:
+            # Building the shared ledger's client can raise other classes,
+            # whose text may quote a URL, so only the class is named.
+            log.warning(
+                "Opened alert %s but failed to record its provenance (%s); "
+                "a later ruling on %s may not sync.",
+                case_id, type(e).__name__, alert.alert_id,
             )
     return case_id
 
@@ -1733,13 +1751,19 @@ async def _page_watch_health(text: str) -> None:
             "summary": text,
         })
         log.warning("HEALTH: paged webhook — %s", text)
+    except RuntimeError as e:
+        log.error("HEALTH: could not page webhook (%s) — %s", e, text)
     except Exception as e:
         # Broad on purpose: this is the best-effort path of last resort,
         # and anything escaping here would kill the loop at the exact
         # moment it first tried to report sickness — httpx.InvalidURL from
         # a typo'd WEBHOOK_URL is not an httpx.HTTPError, so the narrower
         # RuntimeError-only catch did exactly that (review catch).
-        log.error("HEALTH: could not page webhook (%s) — %s", e, text)
+        # Only the class is named: the text of an error that is not our
+        # own may quote WEBHOOK_URL, as idna's does for a host label.
+        log.error(
+            "HEALTH: could not page webhook (%s) — %s", type(e).__name__, text
+        )
 
 
 class WatchdogExit(SystemExit):
