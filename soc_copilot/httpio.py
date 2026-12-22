@@ -58,6 +58,7 @@ through each transport — so "the sync path forgot the 429 case" is not a
 bug this module can have.
 """
 import asyncio
+import re
 import time
 
 import httpx
@@ -161,3 +162,66 @@ def request_sync(
         return attempt(client)
     with httpx.Client(timeout=timeout) as owned:
         return attempt(owned)
+
+
+# --- a value no header can carry -----------------------------------------------
+
+# h11's rule for a header value (h11/_abnf.py, `field_value`), which is what
+# stops a request after the connection is open. A BYTES pattern on purpose:
+# in a str pattern `\s` also takes \x1c to \x1f, and httpx sends those.
+_FIELD_VALUE = re.compile(rb"(?:[^\x00\s]+(?:[ \t]+[^\x00\s]+)*)?")
+_BLANKS = " \t\n\r\x0b\x0c"
+
+# The words for a refused host, which Python (and httpx on a punycode name)
+# can refuse too, and which says nothing of any key. `{url_setting}` is the
+# setting that holds the URL.
+URL_FALLBACK = (
+    "nothing was sent. Is the host name in {url_setting} or in a proxy "
+    "variable such as HTTPS_PROXY one Python refuses, such as a name with "
+    "two dots in a row?"
+)
+
+
+def header_problem(value: str | None) -> str | None:
+    """None when httpx would send `value` in a header, else why not, in words
+    that quote none of it. httpx's own errors quote it, and a key is the usual
+    value."""
+    if not value:
+        return None
+    if not value.isascii():
+        return "has a character outside ASCII"
+    if value != value.strip(_BLANKS):
+        return "starts or ends with a space, tab or line break"
+    if not _FIELD_VALUE.fullmatch(value.encode("ascii")):
+        return "has a control character in it"
+    return None
+
+
+def unsendable(setting: str, value: str | None) -> str | None:
+    """None when the value passes `header_problem`, else the sentence that
+    names the setting."""
+    problem = header_problem(value)
+    if problem is None:
+        return None
+    return f"{setting} {problem}, which no HTTP header can carry, so nothing was sent"
+
+
+def first_unsendable(*settings: tuple[str, str | None]) -> str | None:
+    """The first of these (setting name, value) pairs that no header can carry,
+    as `unsendable` words it."""
+    for setting, value in settings:
+        if (sentence := unsendable(setting, value)) is not None:
+            return sentence
+    return None
+
+
+def tool_refusal(error: Exception, setting: str, key: str | None) -> str:
+    """What a tool tells the model when httpx or Python refused to build its
+    request. Never the text of a LocalProtocolError, which quotes the header
+    and so the key. An idna refusal of a proxy host quotes only the host."""
+    sentence = unsendable(setting, key)
+    if sentence is not None:
+        return sentence
+    if isinstance(error, httpx.LocalProtocolError):
+        return "the request could not be built, so nothing was sent"
+    return str(error)

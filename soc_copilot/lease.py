@@ -235,6 +235,7 @@ class LeaseIndex:
     ) -> None:
         self.name = name
         self._base_url = base_url.rstrip("/")
+        self._api_key = api_key         # kept to be asked about, never shown
         self._headers = {"Authorization": f"ApiKey {api_key}"}
         self._client = client
 
@@ -347,6 +348,15 @@ class LeaseIndex:
         version, _ = self._document(answer)
         return version
 
+    def _unusable_key(self) -> "LeaseError":
+        return self._error(
+            "the request could not be built, so nothing was sent. Is there "
+            "a stray character in ELASTIC_API_KEY, such as a newline at "
+            "its end?",
+            brief="unusable ELASTIC_API_KEY",
+            outage=False,
+        )
+
     def _send(
         self,
         method: str,
@@ -386,6 +396,11 @@ class LeaseIndex:
                 outage=False,
             ) from e
         except (httpx.LocalProtocolError, UnicodeError) as e:
+            if httpio.header_problem(self._api_key) is not None:
+                # The key first: a key that no header can carry is the cause
+                # whatever else is wrong, and the messages below quote the
+                # character that Python refused.
+                raise self._unusable_key() from None
             if isinstance(e, UnicodeError) and _url_host_refused(self._base_url):
                 raise self._error(
                     f"Python will not look up the host in ELASTIC_URL ({e}), "
@@ -416,13 +431,7 @@ class LeaseIndex:
             # httpx quotes the header it refuses, key and all. Its text stays
             # out of the message and out of the chain, because a logged
             # traceback prints both.
-            raise self._error(
-                "the request could not be built, so nothing was sent. Is there "
-                "a stray character in ELASTIC_API_KEY, such as a newline at "
-                "its end?",
-                brief="unusable ELASTIC_API_KEY",
-                outage=False,
-            ) from None
+            raise self._unusable_key() from None
         except httpx.HTTPError as e:
             # An answer httpx cannot decode ends up here too, without its
             # status. It counts as an outage all the same, because it may have

@@ -11,6 +11,7 @@ Search is preferred over submitting fresh scans because it's:
 """
 import httpx
 
+from .. import httpio
 from ..config import settings
 from .base import Tool, ToolResult
 
@@ -134,6 +135,15 @@ class URLScanTool(Tool):
                 success=False,
                 data={},
                 error=f"HTTP {e.response.status_code}: {e.response.text[:200]}",
+            )
+        except (httpx.LocalProtocolError, UnicodeError) as e:
+            # httpx and h11 quote the header they refuse, key and all, and
+            # this text goes on to the model and into every record.
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                data={},
+                error=httpio.tool_refusal(e, "URLSCAN_API_KEY", settings.URLSCAN_KEY),
             )
         except Exception as e:
             return ToolResult(

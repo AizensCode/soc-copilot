@@ -744,6 +744,15 @@ class ElasticLog:
             )
         except httpx.HTTPStatusError:
             raise
+        except (httpx.LocalProtocolError, UnicodeError):
+            # httpx and h11 quote the header they refuse, key and all.
+            why = httpio.unsendable("ELASTIC_API_KEY", self.api_key) or (
+                httpio.URL_FALLBACK.format(url_setting="ELASTIC_URL")
+            )
+            raise RuntimeError(
+                f"shared memory: the request to {self.index} could not be "
+                f"built: {why}"
+            ) from None
         except httpx.HTTPError as e:
             raise RuntimeError(
                 f"shared memory: {self.base_url} unreachable "

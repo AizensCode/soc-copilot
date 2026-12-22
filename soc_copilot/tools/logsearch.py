@@ -35,6 +35,7 @@ import ipaddress
 
 import httpx
 
+from .. import httpio
 from ..config import settings
 from .base import Tool, ToolResult
 
@@ -261,6 +262,13 @@ class SearchLogsTool(Tool):
             return self._fail(
                 f"HTTP {e.response.status_code} from Elastic: "
                 f"{e.response.text[:200]}"
+            )
+        except (httpx.LocalProtocolError, UnicodeError) as e:
+            # httpx and h11 quote the header they refuse, key and all, and
+            # this text goes on to the model and into every record.
+            return self._fail(
+                "log search failed: "
+                + httpio.tool_refusal(e, "ELASTIC_API_KEY", self._api_key)
             )
         except Exception as e:
             # Any transport-level error is non-fatal: the pivot simply
