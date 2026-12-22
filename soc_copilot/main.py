@@ -2343,13 +2343,16 @@ async def _run_watch(args: argparse.Namespace) -> None:
         # malformed value must fail HERE, not at 03:00 when the first page
         # fires and httpx.InvalidURL is all the operator gets (review
         # catch: startup previously checked truthiness only).
+        # The value is never printed: a webhook URL holds its own secret,
+        # and a stray character at its end once put all of it in the journal.
         import httpx
 
         try:
             httpx.URL(settings.WEBHOOK_URL)
         except httpx.InvalidURL as e:
-            log.error("WEBHOOK_URL is not a usable URL (%s): %r",
-                      e, settings.WEBHOOK_URL)
+            log.error(
+                "WEBHOOK_URL is not a usable URL (%s). Its value is not "
+                "shown, because a webhook URL holds its own secret.", e)
             sys.exit(1)
     if args.lease:
         # Before the copilot is built, which can already reach the shared
