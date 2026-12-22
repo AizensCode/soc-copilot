@@ -18,10 +18,18 @@ request instead of the cap silently going away.
 """
 from typing import Any
 
+import httpx
 from anthropic import AsyncAnthropic
 
 from . import httpio
 from .config import settings
+
+try:
+    from httpx2 import InvalidURL as _Httpx2InvalidURL
+except ImportError:  # httpx2 is anthropic's dependency, not ours
+    _HTTPX2_INVALID_URL: tuple[type[Exception], ...] = ()
+else:
+    _HTTPX2_INVALID_URL = (_Httpx2InvalidURL,)
 
 # The longest wait before one retry.
 MAX_RETRY_WAIT_SECONDS = 60.0
@@ -51,4 +59,24 @@ def make_client() -> CappedRetryAnthropic:
     unusable = httpio.unsendable("ANTHROPIC_API_KEY", settings.ANTHROPIC_KEY)
     if unusable is not None:
         raise RuntimeError(unusable)
-    return CappedRetryAnthropic(api_key=settings.ANTHROPIC_KEY)
+    try:
+        return CappedRetryAnthropic(api_key=settings.ANTHROPIC_KEY)
+    except (UnicodeError, httpx.InvalidURL, *_HTTPX2_INVALID_URL):
+        # anthropic 2.20.0 makes each no_proxy host a pattern "all://*<host>"
+        # (anthropic/_utils/_httpx.py:62) that httpx2 2.18.1 parses while the
+        # client is built (httpx2/_client.py:1524). idna refuses the "*" in
+        # front of an xn-- name and a letter outside ASCII is an InvalidURL,
+        # and neither error says which setting to fix.
+        found = httpio.no_proxy_entry(punycode=True)
+        if found is None:
+            raise
+        variable, entry = found
+        kind = (
+            "a punycode name (one with xn--)" if entry.isascii()
+            else "a name with a letter outside ASCII"
+        )
+        raise RuntimeError(
+            f"{variable} lists '{entry}', {kind}, which the Anthropic client "
+            "cannot read, so the Claude client could not be built. Remove "
+            f"that entry from {variable} where soc-copilot runs."
+        ) from None

@@ -58,8 +58,10 @@ through each transport — so "the sync path forgot the 429 case" is not a
 bug this module can have.
 """
 import asyncio
+import os
 import re
 import time
+from urllib.request import getproxies
 
 import httpx
 
@@ -225,3 +227,31 @@ def tool_refusal(error: Exception, setting: str, key: str | None) -> str:
     if isinstance(error, httpx.LocalProtocolError):
         return "the request could not be built, so nothing was sent"
     return str(error)
+
+
+# --- a no_proxy entry a client cannot read -------------------------------------
+
+
+def no_proxy_entry(*, punycode: bool) -> tuple[str, str] | None:
+    """The variable and the first entry of the no_proxy list that an HTTP
+    client may refuse while it is being built, or None.
+
+    The list is the one httpx and httpx2 read, getproxies()'s "no" key, so of
+    no_proxy and NO_PROXY it is the one they use. Each client turns an entry
+    into a pattern and refuses a name with a letter outside ASCII; with
+    `punycode`, an entry with xn-- in it, in upper or lower case, counts too:
+    the Anthropic client refuses those and plain httpx does not. The variable
+    is spelled as in os.environ, and is no_proxy when no variable holds that
+    list.
+    """
+    value = getproxies().get("no", "")
+    for entry in (part.strip() for part in value.split(",")):
+        if not entry.isascii() or (punycode and "xn--" in entry.lower()):
+            spellings = [
+                name for name in os.environ
+                if name.lower() == "no_proxy" and os.environ[name] == value
+            ]
+            if spellings and "no_proxy" not in spellings:
+                return spellings[0], entry
+            return "no_proxy", entry
+    return None

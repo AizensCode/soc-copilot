@@ -513,6 +513,15 @@ in it" names a value that no HTTP header can carry. Nothing was sent, and
 the copilot does not print the value. Remove the character (most often a
 newline at the end of a key copied from a file) and restart.
 
+A line saying that `no_proxy` lists an entry "which the Anthropic client
+cannot read" names a host in the list of hosts to reach without a proxy.
+The Claude client reads that list when it is built and cannot read a
+punycode name (one with `xn--`) or a name with a letter outside ASCII, so
+it was not built and nothing was sent. The line spells the variable as it
+is set: `no_proxy`, `NO_PROXY` or another case. Remove that entry from it
+wherever soc-copilot runs (`.env`, a compose `environment:` entry, a
+systemd `Environment=` line or the shell) and restart.
+
 **The history files are the copilot's memory.** Losing them loses
 prior-sighting context, dedup anchors, the scorecard's evidence, and
 the provenance ledger that lets analyst rulings be trusted. Back up
