@@ -1,8 +1,8 @@
 """A key or setting that no HTTP header can carry stays out of every message
 (no API, no sleep).
 
-The keys are made up, and the one real connection stays on this machine.
-httpx checks a header only when it is about to write it to a connection, so
+The keys are made up, and every connection goes to a port on this machine
+(127.0.0.1) or is refused before any lookup. httpx checks a header only when it is about to write it to a connection, so
 a MockTransport would let a newline and a space through and these tests
 would pass for the wrong reason. The refusals are provoked against a port
 that takes connections and never answers.
@@ -28,7 +28,7 @@ from soc_copilot.elastic import ElasticAlertSource
 from soc_copilot.history import AlertHistoryStore
 from soc_copilot.lease import LeaseError, LeaseIndex
 from soc_copilot.memory import ElasticLog
-from soc_copilot.models import Alert
+from soc_copilot.models import Alert, Investigation
 from soc_copilot.rules import KibanaRuleSource
 from soc_copilot.tools import (
     abuseipdb,
@@ -47,7 +47,11 @@ from soc_copilot.tools.vt_behavior import VTBehaviorTool
 from tests.fake_lease import FakeLeaseIndex
 
 NAME = FakeLeaseIndex.NAME
-UNUSABLE = ["MADEUPKEY\n", "MADEUPKEY ", "MADEUPKEYÉ"]
+# Built at run time: a traceback prints the source line of each frame, and a
+# literal on the line of a call would then read as a leak.
+ACCENT_KEY = "MADEUPKEY" + chr(0xC9)
+ACCENT_ORG = "S" + chr(0xE9) + "curit" + chr(0xE9)
+UNUSABLE = ["MADEUPKEY\n", "MADEUPKEY ", ACCENT_KEY]
 unusable_keys = pytest.mark.parametrize(
     "key", UNUSABLE, ids=["newline", "space", "accent"],
 )
@@ -182,8 +186,33 @@ async def _memory(listener, key):
         ).records()
 
 
+def _thehive_client(listener, key, client, organisation=""):
+    return TheHiveClient(
+        url=_url(listener), api_key=key, organisation=organisation,
+        client=client,
+    )
+
+
+async def _thehive_create(listener, key):
+    investigation = Investigation(
+        alert_id="A1", verdict="false_positive", confidence="high",
+        hypothesis="h", escalation_recommended=False,
+    )
+    async with _async_client(listener) as client:
+        await _thehive_client(listener, key, client).create_alert(
+            _alert(), investigation
+        )
+
+
+async def _thehive_case(listener, key):
+    async with _async_client(listener) as client:
+        await _thehive_client(listener, key, client)._get_case("c1")
+
+
 SERVICES = {
     "elastic": (_elastic, "ELASTIC_API_KEY"),
+    "thehive_create_alert": (_thehive_create, "THEHIVE_API_KEY"),
+    "thehive_get_case": (_thehive_case, "THEHIVE_API_KEY"),
     "kibana": (_kibana, "ELASTIC_API_KEY"),
     "thehive": (_thehive, "THEHIVE_API_KEY"),
     "memory": (_memory, "ELASTIC_API_KEY"),
@@ -206,15 +235,28 @@ async def test_a_service_names_the_key_and_keeps_it_out(listener, key, service):
 async def test_thehive_names_the_organisation(listener):
     with pytest.raises(RuntimeError) as caught:
         async with _async_client(listener) as client:
-            await TheHiveClient(
-                url=_url(listener), api_key="made-up",
-                organisation="Sécurité", client=client,
+            organisation = ACCENT_ORG
+            await _thehive_client(
+                listener, "made-up", client, organisation
             ).fetch_dispositions({}, set())
     error = caught.value
     assert "THEHIVE_ORGANISATION" in str(error)
     assert "THEHIVE_API_KEY" not in str(error)
     assert "é" not in str(error) and "é" not in shown(error)
     assert "\\xe9" not in str(error) and "\\xe9" not in shown(error)
+    assert _heard(listener) == b""
+
+
+async def test_thehive_names_the_key_before_the_organisation(listener):
+    with pytest.raises(RuntimeError) as caught:
+        async with _async_client(listener) as client:
+            await _thehive_client(
+                listener, "MADEUPKEY\n", client, ACCENT_ORG
+            ).fetch_dispositions({}, set())
+    error = caught.value
+    assert "THEHIVE_API_KEY" in str(error)
+    assert "THEHIVE_ORGANISATION" not in str(error)
+    assert not leaked(shown(error)) and "é" not in shown(error)
     assert _heard(listener) == b""
 
 
@@ -228,13 +270,34 @@ async def test_a_refused_host_is_a_runtime_error_naming_the_url():
             ).records()
     assert "ELASTIC_URL" in str(caught.value)
     assert "ELASTIC_API_KEY" not in str(caught.value)
-    # The async transport looks the name up in a thread and gets "Name or
-    # service not known", an ordinary ConnectError, and no UnicodeError. That
-    # keeps its type and its text, as it does today.
+    # httpx refuses a punycode part that does not decode while it builds the
+    # request, so this makes no lookup at all.
+    refused = "http://xn--zz.test:9200"
     async with httpx.AsyncClient(timeout=1, trust_env=False) as aclient:
-        with pytest.raises(httpx.ConnectError) as caught:
-            await ElasticAlertSource(host, "made-up", client=aclient).fetch_alert_hits()
+        with pytest.raises(RuntimeError) as caught:
+            await ElasticAlertSource(
+                refused, "made-up", client=aclient
+            ).fetch_alert_hits()
+    assert "ELASTIC_URL" in str(caught.value)
     assert "ELASTIC_API_KEY" not in str(caught.value)
+    assert "made-up" not in shown(caught.value)
+
+
+async def test_kibana_and_thehive_name_their_url_when_the_host_is_refused():
+    refused = "http://xn--zz.test"
+    async with httpx.AsyncClient(timeout=1, trust_env=False) as client:
+        with pytest.raises(RuntimeError) as kibana:
+            await KibanaRuleSource(
+                url=refused, api_key="made-up", client=client
+            ).fetch()
+        with pytest.raises(RuntimeError) as thehive:
+            await TheHiveClient(
+                url=refused, api_key="made-up", organisation="", client=client
+            ).fetch_dispositions({}, set())
+    assert "KIBANA_URL" in str(kibana.value)
+    assert "ELASTIC_API_KEY" not in str(kibana.value)
+    assert "THEHIVE_URL" in str(thehive.value)
+    assert "THEHIVE_API_KEY" not in str(thehive.value)
 
 
 # --- the tools ----------------------------------------------------------------
@@ -413,7 +476,7 @@ def test_lease_names_the_key_when_the_host_is_refused_too():
     with httpx.Client(timeout=1, trust_env=False) as client:
         with pytest.raises(LeaseError) as caught:
             LeaseIndex(
-                "http://es..test:9200", "MADEUPKEYÉ", NAME, client=client,
+                "http://es..test:9200", ACCENT_KEY, NAME, client=client,
             ).read("x")
     error = caught.value
     assert error.brief == "unusable ELASTIC_API_KEY"
@@ -425,13 +488,39 @@ def test_lease_names_the_key_when_the_host_is_refused_too():
 # --- the guard ----------------------------------------------------------------
 
 
-async def test_an_answer_that_is_not_utf8_is_not_called_unsent():
+async def _guard_elastic(client):
+    await ElasticAlertSource(
+        url="http://es.test:9200", api_key="made-up", client=client,
+    ).fetch_alert_hits()
+
+
+async def _guard_thehive_query(client):
+    await _thehive_guard_client(client).fetch_dispositions({}, set())
+
+
+async def _guard_thehive_create(client):
+    investigation = Investigation(
+        alert_id="A1", verdict="false_positive", confidence="high",
+        hypothesis="h", escalation_recommended=False,
+    )
+    await _thehive_guard_client(client).create_alert(_alert(), investigation)
+
+
+def _thehive_guard_client(client):
+    return TheHiveClient(
+        url="http://hive.test:9000", api_key="made-up", organisation="",
+        client=client,
+    )
+
+
+@pytest.mark.parametrize("call", [
+    _guard_elastic, _guard_thehive_query, _guard_thehive_create,
+], ids=["elastic", "thehive_query", "thehive_create_alert"])
+async def test_an_answer_that_is_not_utf8_is_not_called_unsent(call):
     def answer(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b'{"hits": "\xff"}')
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
-        with pytest.raises(Exception) as caught:
-            await ElasticAlertSource(
-                url="http://es.test:9200", api_key="made-up", client=client,
-            ).fetch_alert_hits()
+        with pytest.raises(UnicodeDecodeError) as caught:
+            await call(client)
     assert "nothing was sent" not in str(caught.value)
