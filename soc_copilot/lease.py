@@ -203,9 +203,13 @@ def http_client() -> httpx.Client:
 
     It keeps no cookies. Leasing needs none, and one that a proxy sets
     would go back with every later request: one with a character outside
-    ASCII makes each of them fail to build, and the error blames the key."""
+    ASCII makes each of them fail to build, and the error blames the key.
+
+    It is built under httpio's guard, as a request's own client is: a proxy
+    or no_proxy value it cannot read is a RuntimeError with `build_refusal`'s
+    line, in place of httpx's error, which can quote a proxy's password."""
     no_cookies = CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
-    return httpx.Client(timeout=_TIMEOUT_SECONDS, cookies=no_cookies)
+    return httpio.build_client(httpx.Client, timeout=_TIMEOUT_SECONDS, cookies=no_cookies)
 
 
 class LeaseIndex:

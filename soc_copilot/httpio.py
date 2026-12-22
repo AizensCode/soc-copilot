@@ -64,6 +64,7 @@ import asyncio
 import os
 import re
 import time
+from typing import TypeVar
 from urllib.request import getproxies
 
 import httpx
@@ -132,7 +133,7 @@ async def request(
 
     if client is not None:
         return await attempt(client)
-    async with _owned(httpx.AsyncClient, timeout) as owned:
+    async with build_client(httpx.AsyncClient, timeout=timeout) as owned:
         return await attempt(owned)
 
 
@@ -166,18 +167,21 @@ def request_sync(
 
     if client is not None:
         return attempt(client)
-    with _owned(httpx.Client, timeout) as owned:
+    with build_client(httpx.Client, timeout=timeout) as owned:
         return attempt(owned)
 
 
-def _owned(
-    client_class: type[httpx.Client] | type[httpx.AsyncClient], timeout: float
-) -> httpx.Client | httpx.AsyncClient:
-    """A client for one call, built here so that only the build is guarded:
-    the caller enters it, and its request attempts raise as they always did.
-    A setting the client cannot read becomes `build_refusal`'s line."""
+_Client = TypeVar("_Client", httpx.Client, httpx.AsyncClient)
+
+
+def build_client(client_class: type[_Client], **kwargs) -> _Client:
+    """A plain httpx client of `client_class`, built with `kwargs`, where only
+    the build is guarded: a setting the client cannot read becomes
+    `build_refusal`'s line in a RuntimeError, and any other error goes out as
+    it is. The caller enters the client, so its requests raise as they always
+    did. Both transports build their own clients here, and so does the lease."""
     try:
-        return client_class(timeout=timeout)
+        return client_class(**kwargs)
     except (ValueError, httpx.InvalidURL) as error:  # a UnicodeError is a ValueError
         line = build_refusal(error, anthropic=False)
         if line is None:
@@ -301,13 +305,13 @@ def no_proxy_entry(*, punycode: bool) -> tuple[str, str] | None:
 
 # --- a client that cannot be built --------------------------------------------
 
-# The settings a client reads while it is being built, in the order a line
-# names them. Only the Anthropic client reads the first.
-BUILD_SETTINGS = (
-    "ANTHROPIC_BASE_URL",
-    "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
-    "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+# The proxy URL settings, then all the settings a client reads while it is
+# being built, each in the order a line names them. Only the Anthropic client
+# reads ANTHROPIC_BASE_URL.
+PROXY_URL_SETTINGS = (
+    "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
 )
+BUILD_SETTINGS = ("ANTHROPIC_BASE_URL", *PROXY_URL_SETTINGS, "NO_PROXY", "no_proxy")
 
 # How httpx and httpx2 both begin the ValueError for a proxy URL whose scheme
 # they do not know. The rest of it quotes the URL, user name and all.
@@ -323,36 +327,37 @@ def build_refusal(error: Exception, *, anthropic: bool) -> str | None:
     of httpx or httpx2, or a ValueError, of which only the one for a proxy
     URL with an unknown scheme counts. `anthropic` is True for the Claude
     client, which also reads ANTHROPIC_BASE_URL and refuses a punycode
-    no_proxy entry, and False for the plain httpx client that `request` and
-    `request_sync` build.
+    no_proxy entry, and False for the plain httpx clients `build_client`
+    builds.
 
-    The line names the variable and the entry `no_proxy_entry` gives. It
-    quotes the entry through `printable`, unless the entry holds an "@",
-    which can come before a password: then it says what the entry is and
-    quotes none of it. Without such an entry the line names the error's class
-    and each setting that is set, or all of them when none is. It never holds
+    That ValueError says a proxy URL is the cause, so its line blames no
+    entry of no_proxy: it names the error's class and each proxy URL setting
+    that is set, or all six when none is. For the other errors the line names
+    the variable and the entry `no_proxy_entry` gives. It quotes the entry
+    through `printable`, unless the entry holds an "@", which can come before
+    a password: then it says what the entry is and quotes none of it.
+    Without such an entry the line names the error's class and each setting
+    the client reads that is set, or all of them when none is. No line holds
     any other part of a value: the error's own text can quote a password.
     """
-    if (
-        isinstance(error, ValueError)
-        and not isinstance(error, UnicodeError)
-        and not str(error).startswith(UNKNOWN_PROXY_SCHEME)
-    ):
-        return None
     if anthropic:
         reader, outcome = "the Anthropic client", "the Claude client could not be built"
-        settings = BUILD_SETTINGS
     else:
         reader, outcome = "the HTTP client", "the request was not sent"
-        settings = BUILD_SETTINGS[1:]
-    found = no_proxy_entry(punycode=anthropic)
-    if found is not None:
-        variable, entry = found
-        return (
-            f"{variable} lists {_shown_entry(entry)}, which {reader} cannot "
-            f"read, so {outcome}. Remove that entry from {variable} where "
-            "soc-copilot runs."
-        )
+    if isinstance(error, ValueError) and not isinstance(error, UnicodeError):
+        if not str(error).startswith(UNKNOWN_PROXY_SCHEME):
+            return None
+        settings = PROXY_URL_SETTINGS
+    else:
+        found = no_proxy_entry(punycode=anthropic)
+        if found is not None:
+            variable, entry = found
+            return (
+                f"{variable} lists {_shown_entry(entry)}, which {reader} cannot "
+                f"read, so {outcome}. Remove that entry from {variable} where "
+                "soc-copilot runs."
+            )
+        settings = BUILD_SETTINGS if anthropic else BUILD_SETTINGS[1:]
     named = [name for name in settings if os.environ.get(name)] or list(settings)
     listed = named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
     return (

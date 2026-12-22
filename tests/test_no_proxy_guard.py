@@ -28,7 +28,7 @@ import httpx
 import idna
 import pytest
 
-from soc_copilot import claude_client, httpio
+from soc_copilot import claude_client, httpio, lease
 from soc_copilot import config as config_mod
 from soc_copilot import elastic as elastic_mod
 from soc_copilot import main as main_mod
@@ -67,6 +67,7 @@ ALL_EIGHT = (
     "HTTPS_PROXY, https_proxy, HTTP_PROXY, http_proxy, ALL_PROXY, all_proxy, "
     "NO_PROXY and no_proxy"
 )
+ALL_SIX = "HTTPS_PROXY, https_proxy, HTTP_PROXY, http_proxy, ALL_PROXY and all_proxy"
 WITH_A_USER = "an entry written as a URL with a user name"
 BARE_WITH_A_USER = "an entry with a user name"
 
@@ -693,6 +694,134 @@ async def test_an_error_after_the_build_comes_out_as_it_is(
         await _send(transport, url, headers=headers)
 
 
+# --- a proxy scheme the clients do not know -----------------------------------
+
+# The error for it says a proxy URL is the cause, so the line names only the
+# proxy URL settings and never blames an entry of no_proxy.
+SITES = ["make_client", *TRANSPORTS]
+
+
+async def _build_at(site: str) -> None:
+    """Build the client at `site`: make_client's, or the one httpio's sync or
+    async request builds."""
+    if site == "make_client":
+        make_client()
+    else:
+        await _send(site)
+
+
+def _line_at(site: str, error_class: str, names: str) -> str:
+    """The line `site` gives when it names settings."""
+    if site == "make_client":
+        return unread(error_class, names)
+    return unread_request(error_class, names)
+
+
+def _refuse_at(monkeypatch, site: str, error: Exception) -> None:
+    """Building the client at `site` raises `error`."""
+    if site == "make_client":
+        _refuse(monkeypatch, lambda text: error)
+    else:
+        _refuse_builds(monkeypatch, error)
+
+
+def _scheme_error() -> ValueError:
+    """The error both clients raise for a proxy scheme they do not know, with
+    the proxy URL quoted as they quote it."""
+    return ValueError(f"Unknown scheme for proxy URL {PROXY!r}")
+
+
+@pytest.mark.parametrize("site", SITES)
+async def test_an_unknown_proxy_scheme_is_not_blamed_on_a_no_proxy_entry(monkeypatch, site):
+    """No stand-in. Both clients build their proxies before they read
+    no_proxy, so the scheme error comes first, beside an entry the helper
+    names for both. The line names the proxy setting that is set, and neither
+    no_proxy nor an entry of it. The error's own text quoted the user name."""
+    monkeypatch.setenv("HTTPS_PROXY", FTP_PROXY)
+    monkeypatch.setenv("no_proxy", f"{READ},{ACCENTED}")
+    with pytest.raises(RuntimeError) as caught:
+        await _build_at(site)
+    error = caught.value
+    assert str(error) == _line_at(site, "ValueError", "HTTPS_PROXY")
+    assert error.__cause__ is None and error.__suppress_context__
+    assert "MADEUPKEY" not in shown(error)
+
+
+@pytest.mark.parametrize("site", SITES)
+async def test_an_unknown_proxy_scheme_names_the_proxy_urls_that_are_set(monkeypatch, site):
+    """In a fixed order, and neither ANTHROPIC_BASE_URL nor no_proxy, though
+    both are set."""
+    for variable, value in OUT_OF_ORDER:
+        monkeypatch.setenv(variable, value)
+    _refuse_at(monkeypatch, site, _scheme_error())
+    with pytest.raises(RuntimeError) as caught:
+        await _build_at(site)
+    assert str(caught.value) == _line_at(
+        site, "ValueError", "HTTPS_PROXY, http_proxy and ALL_PROXY"
+    )
+    assert "MADEUPKEY" not in shown(caught.value)
+
+
+@pytest.mark.parametrize("site", SITES)
+async def test_an_unknown_proxy_scheme_names_all_six_proxy_urls_when_none_is_set(
+    monkeypatch, site
+):
+    """ANTHROPIC_BASE_URL and both spellings of no_proxy are set, each list
+    with an entry the helper names, and the line names none of them."""
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://MADEUPKEY.example")
+    monkeypatch.setenv("NO_PROXY", ACCENTED)
+    monkeypatch.setenv("no_proxy", ACCENTED)
+    _refuse_at(monkeypatch, site, _scheme_error())
+    with pytest.raises(RuntimeError) as caught:
+        await _build_at(site)
+    assert str(caught.value) == _line_at(site, "ValueError", ALL_SIX)
+    assert "MADEUPKEY" not in shown(caught.value)
+
+
+# --- the lease's client -------------------------------------------------------
+
+# A URL entry with no "*", so the helper judges none of it. Its "xn--x" is no
+# valid punycode: plain httpx refuses it, and the Anthropic client builds with it.
+BAD_A_LABEL = "http://xn--x.example"
+
+
+@pytest.mark.parametrize("environment, line", [
+    ([("no_proxy", f"{READ},{BAD_A_LABEL}")], unread_request("IDNAError", "no_proxy")),
+    ([("no_proxy", f"{READ},{ACCENTED}")],
+     request_sentence("no_proxy", f"'{ACCENTED}', {ACCENTED_KIND}")),
+    ([("HTTPS_PROXY", SLASHED_PROXY)], unread_request("InvalidURL", "HTTPS_PROXY")),
+    ([("https_proxy", FTP_PROXY), ("no_proxy", f"{READ},{ACCENTED}")],
+     unread_request("ValueError", "https_proxy")),
+], ids=[
+    "url-with-a-bad-a-label", "outside-ascii", "slash-in-a-proxy-password",
+    "ftp-proxy-beside-an-entry",
+])
+def test_the_lease_client_gives_one_line_and_no_value(monkeypatch, environment, line):
+    """No stand-in. --watch --lease builds this client once the Claude client
+    is built, and the Claude client builds with the first of these values.
+    The line is the one a request gives."""
+    for variable, value in environment:
+        monkeypatch.setenv(variable, value)
+    with pytest.raises(RuntimeError) as caught:
+        lease.http_client()
+    error = caught.value
+    assert str(error) == line
+    assert error.__cause__ is None and error.__suppress_context__
+    assert "MADEUPKEY" not in shown(error)
+
+
+@pytest.mark.parametrize("words", [
+    "MADEUPKEY", "MADEUPKEY: Unknown scheme for proxy URL",
+], ids=["other-words", "the-scheme-words-later"])
+def test_the_lease_client_lets_another_value_error_out(monkeypatch, words):
+    monkeypatch.setenv("no_proxy", ACCENTED)
+    error = ValueError(words)
+    _refuse_builds(monkeypatch, error)
+    with pytest.raises(ValueError) as caught:
+        lease.http_client()
+    assert caught.value is error
+
+
 # --- through the CLI ----------------------------------------------------------
 
 ALERT = {
@@ -814,6 +943,23 @@ def test_shared_memory_with_an_entry_httpx_refuses_stops_in_one_line(
     assert err.splitlines() == [
         "Configuration error: "
         + request_sentence("no_proxy", f"'{ACCENTED}', {ACCENTED_KIND}")
+    ]
+    assert "Traceback" not in out + err
+    assert "MADEUPKEY" not in out + err
+
+
+def test_a_lease_client_httpx_cannot_build_stops_a_watch_in_one_line(
+    monkeypatch, capsys, tmp_path
+):
+    """The real clients and the real parser. The Claude client builds with a
+    URL entry that holds no "*", and --lease then builds its own client,
+    which refuses that entry."""
+    _settings_for_a_start(monkeypatch, tmp_path)
+    monkeypatch.setenv("no_proxy", f"{READ},{BAD_A_LABEL}")
+    code, out, err = _start(monkeypatch, capsys, ["--watch", "--lease"])
+    assert code == 1
+    assert err.splitlines() == [
+        "Configuration error: " + unread_request("IDNAError", "no_proxy")
     ]
     assert "Traceback" not in out + err
     assert "MADEUPKEY" not in out + err

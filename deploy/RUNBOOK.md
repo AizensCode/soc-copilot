@@ -530,7 +530,9 @@ hold a password. Remove that entry from it wherever soc-copilot runs
 the shell) and restart. Any other proxy value the clients cannot read,
 such as a raw `/` in a password in `HTTPS_PROXY`, stops soc-copilot with
 one line that names the error and the settings that are set, and none of
-their values. Check each of them in those same places and restart.
+their values. For a proxy URL whose scheme the clients do not know, such as
+`ftp://`, that line names only the proxy URL settings that are set. Check
+each setting the line names in those same places and restart.
 
 **The history files are the copilot's memory.** Losing them loses
 prior-sighting context, dedup anchors, the scorecard's evidence, and
