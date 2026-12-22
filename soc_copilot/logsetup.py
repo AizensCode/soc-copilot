@@ -1,7 +1,10 @@
 """How the desk speaks: logging, configured at the CLI shell only.
 
 The library modules never log — they compute, raise, or return, and the
-CLI shell (soc_copilot/main.py) is the single narrator. That was already
+CLI shell (soc_copilot/main.py) is the single narrator. The lease
+(soc_copilot/lease.py) has no logger of its own either: it speaks through
+the shell's voice, a callable the shell hands it, because its renewer
+thread has to be heard while the watch loop is hung. The rule was already
 true when the narration was 60-odd print() calls; this module keeps the
 single-narrator property and gives the narration what print() could not:
 

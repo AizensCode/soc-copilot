@@ -34,7 +34,7 @@ Eight of the samples are benign counterparts: a credentialed vulnerability scan,
 
 The copilot remembers past investigations, surfaces prior sightings, clusters related alerts into campaigns, and feeds that context back into the escalation decision (`AlertHistoryStore`). The correlation itself is deterministic and rule-based (a shared IOC, /24 or host within a window); nothing is learned.
 
-With `HISTORY_BACKEND=elastic` the memory is shared across a desk, but the queue is not. Two `--watch` instances polling one alert index will both pick up the same alert and both pay for it, because nothing here leases an alert to one instance.
+With `HISTORY_BACKEND=elastic` the memory is shared across a desk, and with `--lease` so is an alert queue. Every watcher of the queue runs with the flag, one of them works the queue, and the others stand by and take over when it dies, stops or hangs. That gives failover and makes a second watcher started by mistake harmless, and it gives no extra throughput, because one watcher works at a time. It leaves some things as they were. After a failover the new active watcher pays for its own first copy of a noisy detection under `--dedup`, because dedup never borrows another instance's verdict. Without shared memory, an analyst ruling on an alert another watcher worked is not applied until that watcher is active again, because a sync trusts a ruling only for an alert its own records show it handled. One-shot `--from-elastic` runs ignore the lease, and so does a watcher started without the flag, which works the queue alongside the active one exactly as two watchers did before. The rest is in [the known limits of leasing](design/operations.md#known-limits).
 
 ## Coverage is only as complete as the import
 

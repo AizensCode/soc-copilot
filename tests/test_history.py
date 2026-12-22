@@ -666,3 +666,18 @@ def test_progress_fold_advances_its_cursor_and_never_refolds(tmp_path):
     store.record_watch_progress("A5", "d", "started")
     store.watch_progress("A5")
     assert store._watch_progress_seen == 6      # only the new line
+
+
+def test_interrupted_runs_are_the_alerts_whose_latest_entry_is_started(tmp_path):
+    store = _store(tmp_path)
+    store.record_watch_progress("A1", "d1", "started", attempt_id="try-1")
+    store.record_watch_progress("A2", "d2", "started")
+    store.record_watch_progress("A2", "d2", "completed")
+    store.record_watch_progress("A3", "d3", "started")
+    store.record_watch_progress("A3", "d3", "lost")
+    assert store.watch_progress("A1") is not None       # part of the ledger is already folded
+    store.record_watch_progress("A4", "d4", "started")
+    runs = store.interrupted_runs()
+    assert [(r["alert_id"], r.get("attempt_id")) for r in runs] == [("A1", "try-1"), ("A4", None)]
+    runs[0]["phase"] = "completed"                      # a copy: the store's own view is untouched
+    assert store.watch_progress("A1")["phase"] == "started"

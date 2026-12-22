@@ -40,9 +40,13 @@ kinds of caller: the investigation path is async, and the history store
 called from sync report commands as well as from inside the async loop,
 and making the store async would have meant an await at ~40 call sites.
 The sync transport therefore BLOCKS the event loop while a shared-memory
-read is in flight. That costs nothing in throughput — the watch loop
-works one alert at a time and starts no concurrent tasks — but it is not
-free: the graceful-shutdown handler runs on that loop, so a SIGTERM
+read is in flight. That costs nothing in throughput, because the watch
+loop works one alert at a time and starts no concurrent tasks. The one
+exception is the lease's renewer (soc_copilot/lease.py), and this
+blocking is why it has a thread of its own: on the loop, its renewals
+would wait behind these reads, several of which can come in a row, and
+a watcher that is only busy could lose its lease. Still, the blocking is
+not free: the graceful-shutdown handler runs on that loop, so a SIGTERM
 arriving mid-read waits for the request (bounded by the 20s timeout plus
 one backoff) before the drain begins. Stated rather than implied,
 because "nothing else runs" was not quite true.

@@ -15,7 +15,9 @@ the operator's decisions, not defaults: `--auto-close` (autonomous
 closure of high-confidence false positives behind a deterministic
 gate), `--notify` (webhook pages for escalations), `--case` (TheHive
 alerts), `--dedup` (suppress near-duplicate repeats), `--tiered`
-(cheap-model first pass), `--agentic` (tool-using investigations).
+(cheap-model first pass), `--agentic` (tool-using investigations),
+`--lease` (several watchers on one queue, one working while the others
+stand by; see [Running standbys](#running-standbys)).
 Start with none of them; add each after it earns trust (the
 [calibration notes](../docs/design/calibration.md) are the evidence trail).
 
@@ -27,12 +29,13 @@ Start with none of them; add each after it earns trust (the
 | `data/history/dispositions.jsonl` | analyst rulings synced from TheHive | append-only |
 | `data/history/closures.jsonl` | autonomous closures the desk performed | append-only |
 | `data/history/created_alerts.jsonl` | provenance ledger of TheHive alerts it opened | append-only |
-| `data/history/watch_progress.jsonl` | the watch loop claiming (`started`) and finishing (`completed`) each alert | append-only |
+| `data/history/watch_progress.jsonl` | the watch loop claiming (`started`) and finishing (`completed`) each alert, and with `--lease` giving up (`lost`) the claims it left unfinished before it takes the lease from another instance or creates it | append-only |
 | `data/history/archive/<stamp>/` | records aged out by `--rotate-history` | written only by that command |
 | `data/rules/elastic_rules.json` | the imported detection-rule inventory | written only by `--import-rules`; gitignored |
 | Elastic memory index (shared memory only) | investigation records and analyst rulings, when `HISTORY_BACKEND=elastic` | remote; replaces the first two rows above |
 | Elastic results index | investigation docs, analyst-ruling annotations | remote |
 | Elastic **alerts** index | status updates (acknowledged/closed) on worked alerts | remote |
+| Elastic **lease** index (with `--lease`; `ELASTIC_LEASE_INDEX`, default `soc-copilot-leases`) | one lease document per alerts index, rewritten in place, and one probe document per instance, rewritten at every start | remote |
 | TheHive (with `--case`) | alert objects for escalations | remote |
 | Webhook (with `--notify`, and health pages) | JSON POSTs | remote |
 
@@ -47,6 +50,14 @@ and by the resume path to check whether an interrupted run had already
 indexed its result. Elastic's `write` privilege does not imply `read`,
 so a write-only key fails both, and the resume failure surfaces as a
 failed alert on the first cycle after a crash-restart.
+
+With `--lease` the key also needs `read`, `write` and
+`view_index_metadata` on the lease index, plus `create_index` unless an
+admin creates that index once beforehand: Elasticsearch's `write` covers
+documents and does not allow creating an index. At startup the watcher
+tries all of it that the start needs, `create_index` only when the index
+is missing, and a key that falls short exits 1, naming the index and
+these privileges.
 
 Nothing else. No temp files, no log files on disk — the process's
 streams are the log, and `journalctl`/`docker logs` capture both:
@@ -241,17 +252,234 @@ never exists, and a documented block on autonomous closure silently
 becomes an auto-close.
 
 Shared memory shares **memory, not work assignment**. Two `--watch`
-instances polling the same alert index will both pick up the same open
-alert and both pay for it; nothing here leases an alert. Partition the
-queue (different Elastic queries per instance) or run one watcher and as
-many read-only `--ask`/report users as you like — the second shape is the
-one this was built for.
+instances polling the same alert index both pick up the same open alert
+and both pay for it, unless every watcher of that index runs with
+`--lease`: then one works the queue and the others stand by.
+[Running standbys](#running-standbys) below says how.
 
 Finally: a memory outage **fails loudly**. A store that answered "no
 prior sightings" because the cluster was unreachable would turn every
 gate that rests on memory off at exactly the moment nobody is watching,
 so a read that cannot reach the index raises, the cycle is marked sick,
 and the dead-man's switch above takes it from there.
+
+## Running standbys
+
+With `--lease`, several watchers share one alert queue. One of them,
+the active watcher, holds the queue's lease, a small document in
+Elasticsearch, and works the queue as the rest of this runbook
+describes. The others stand by: they fetch nothing, investigate nothing
+and sync nothing, and they read the lease every 10 seconds, or every
+poll interval if that is shorter. When the active watcher dies, stops
+or hangs, one of them takes the lease over and starts working. That
+gives failover, and it makes a second watcher started by mistake
+harmless. It gives no extra throughput, because one watcher works at a
+time. The design and its reasons are in
+[One active watcher, with standbys](../docs/design/operations.md#one-active-watcher-with-standbys).
+
+### What every watcher needs
+
+- **`--lease`.** A watcher started without it ignores the lease and
+  works the queue alongside the active one, and nothing can tell.
+- **The same `ELASTIC_ALERTS_INDEX`, spelled the same way.** The lease
+  belongs to the index name as written, so an alias on one watcher and
+  its backing index on another make two leases, and both watchers work
+  every alert.
+- **The same lease settings**: `ELASTIC_LEASE_INDEX`,
+  `LEASE_TTL_SECONDS` and `LEASE_STALL_SECONDS`. A standby with a
+  shorter TTL than the active watcher's can take the lease from it while
+  it is alive.
+- **Its own `INSTANCE_ID`.** The lease names its holder by it, and a
+  watcher that finds its own id on the lease treats the interrupted runs
+  in its ledger as its own to finish. Two watchers under one id can take
+  each other for themselves, and one can then resume its own interrupted
+  run on an alert the other has since finished, once an analyst
+  re-opens it.
+- **Its own `HISTORY_PATH`**, with or without shared memory, because the
+  three local ledgers beside it are single-writer files.
+- **A key with the lease privileges** listed under
+  [Everything it writes](#everything-it-writes).
+
+That is why `docker compose up --scale watch=2` will not do: the shipped
+compose file pins one `hostname:` and mounts one `./data`, so every
+replica would get the same instance id and the same ledgers. A standby
+is a deployment of its own, best on another host, where it also survives
+whatever takes the first host down. On one host, add a second compose
+service or a second systemd unit and give it its own `INSTANCE_ID`, and
+a `HISTORY_PATH` in a directory of its own under `data/`, such as
+`data/history-b/investigations.jsonl`, since the shipped unit lets it
+write nowhere else and compose keeps nothing else. Set both in compose
+under `environment:`, which wins over `env_file:`, and in systemd with
+`Environment=` lines, which `.env` does not override. Add `--lease` to
+every watcher's command.
+
+### The lease settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ELASTIC_LEASE_INDEX` | `soc-copilot-leases` | where the lease lives |
+| `LEASE_TTL_SECONDS` | 300 | how long the lease may go unrenewed before a standby takes it; also about how long the queue waits after the active watcher crashes |
+| `LEASE_STALL_SECONDS` | 3600 | how long the active watcher's loop may make no progress before it hands the lease over |
+
+The watcher checks them at startup, and a setting that breaks a rule
+exits 1 with one line, `--lease: ...`, naming the setting, its value and
+the limit:
+
+- `LEASE_TTL_SECONDS` is at least 150.
+- `LEASE_STALL_SECONDS` is at least twice the TTL, and at least twice
+  the poll interval.
+- With resuming on, `RESUME_WINDOW_MINUTES` is more than twice the TTL,
+  counted in seconds: at least 11 with the default TTL, and at least 6
+  with the smallest TTL allowed. A watcher restarted after a crash waits
+  a TTL before it works again, and it must still be inside the window
+  when it gets back to the interrupted alert. The default of 30 passes,
+  and 0 (resuming off) always does. A window of 1 to 10 minutes with the
+  default TTL does not, and the watcher refuses to start.
+- `ELASTIC_LEASE_INDEX` is not the alerts, results, events or memory
+  index. The check compares names only, so it cannot see through an
+  alias, and the lease, a document rewritten in place, would then land
+  among another index's data. Make the lease index a concrete index of
+  its own, never an alias of another.
+
+A cluster that cannot be reached at startup is not a configuration
+problem and does not exit 1: the watcher logs a WARNING and starts
+standing by, and its failed reads page and exit like any outage. With
+`HISTORY_BACKEND=elastic` the memory index is checked first, and an
+outage there still exits 1 (see
+[Exit codes and restarts](#exit-codes-and-restarts)).
+
+### Shared memory, if the desk syncs rulings
+
+Only the active watcher syncs rulings from TheHive, and a sync applies
+a ruling only to an alert its own records show it handled. With local
+memory, a ruling on an alert another watcher worked is therefore not
+applied: every sync, five minutes apart, lists it in a WARNING among
+the rulings not applied, and the alert's results row goes without the
+analyst's verdict until the watcher that worked the alert is active
+again, or until `--sync-feedback` runs on that watcher's history. With
+`HISTORY_BACKEND=elastic` the active watcher sees every instance's
+investigations and applies all their rulings. A desk that syncs rulings
+should share memory.
+
+### How long a failover takes
+
+- **A crash** (or SIGKILL, a second SIGTERM, or a drain that outlasts
+  the stop grace) leaves the lease behind. A standby takes it over a TTL
+  after the last renewal it saw, plus up to ten seconds. The active
+  watcher renews at least every third of a TTL, so with the default TTL
+  the queue waits between about three and five minutes. The new active
+  watcher investigates the alert that was in flight afresh, because it
+  cannot finish another watcher's run.
+- **A clean stop** finishes the alert in flight and then releases the
+  lease, and so does an exit 2 from the watchdog or from a dead renewer,
+  which comes between alerts. A standby takes the lease over within
+  about ten seconds of the release. When the cluster is down at that
+  moment the release cannot land, and the lease lapses a TTL after its
+  last renewal instead. A watcher restarted at once after an exit 2
+  leaves that release to the standbys for 20 seconds before it takes
+  it back itself.
+- **A hang.** Once the active watcher's loop has made no progress for
+  `LEASE_STALL_SECONDS` (an hour by default), it logs an ERROR, `The
+  watch loop has made no progress for ...`, and releases the lease. A
+  standby takes over within about ten seconds and pages (see
+  [Health pages](#health-pages)). If the release cannot land, the lease
+  lapses a TTL after its last renewal, and that takeover does not page.
+- **The active watcher cut off from Elasticsearch.** Its cycles fail
+  and page as for any outage, a standby that can still reach the
+  cluster takes over a TTL after the last renewal it saw, and the
+  cut-off watcher stands by once it hears from the cluster again. A
+  standby that is cut off too does not count the outage against the
+  holder, so it never takes the lease from a live watcher the moment
+  the cluster returns.
+
+After a failover under `--dedup`, the new active watcher pays for its
+own first copy of a noisy detection, because dedup never borrows
+another instance's verdict.
+
+To see which watcher is active, read a standby's log: it says `Standing
+by: <holder> holds the lease on <alerts index> (token ...)` when it
+starts and whenever the holder or the token changes. The watcher that
+takes the lease logs `Took the lease on <alerts index>: ...` at WARNING,
+saying how it got it. Every watcher's startup line carries its lease
+settings, for example `lease soc-copilot-leases/1a2b3c4d, TTL 300s,
+stall limit 3600s, holder soc-desk-01, token 9f8e7d6c`. Compare those
+lines across the watchers of a queue: the eight characters after the
+index name identify the queue's lease, and they and the settings must
+match on every watcher, while the holders differ.
+
+### Handing over, and leaving the lease alone
+
+To force a handover, stop the active watcher: `systemctl stop` its unit,
+or `docker compose stop` its service, naming only that one. It drains,
+releases the lease, and a standby takes over within seconds. Wait for
+the standby's `Took the lease on ...` line, then start the old one
+again, and it comes back as a standby. Do not use `systemctl restart` or
+`docker compose restart` for this: the restarted watcher can take its
+own `stop` release straight back before any standby has read it.
+
+Stop **every** watcher before you touch the lease document or the lease
+index, and never edit or delete either to force a handover. Deleting the
+document or the index, or setting `released` by hand, under a running
+watcher lets a standby take over at once, and an alert the old holder
+was delivering at that moment can be delivered twice, with a second
+results row, a second status write and a second page. Deleting the index
+can cost more. A new index numbers its writes from zero again, so the
+old holder's next renewal can be accepted on a version the new holder
+wrote. The old holder then has the lease back without knowing it was
+gone, and it goes on working the rest of its cycle beside the new
+holder, including alerts the new holder has already worked.
+
+### When the active watcher pages and a standby is healthy
+
+Stop the active watcher. A sick active watcher keeps the lease: one
+whose cycles keep running and complete no work (the model key on its
+host expired, say) pages after three cycles and hands over only when it
+exits after thirty, and a streak confined to one failing alert never
+exits at all. When it does exit and a supervisor restarts it at once,
+the restarted watcher does not take the queue back: it logs `Standing
+by: this instance, <id>, released the lease on <alerts index>
+(watchdog), ...` and leaves the release to the standby for 20 seconds.
+Stopping it hands the queue to the standby within seconds, and its own
+problem can be fixed while it is out of the way.
+If the page names one alert that fails cycle after cycle, acknowledge
+or fix that alert in Elastic instead: a standby would fail on it too.
+
+### When to raise `LEASE_STALL_SECONDS`
+
+When one investigation, or one feedback sync from TheHive, can run
+longer than it. A single model call, or a sync that reads a TheHive case
+for every alert promoted to one, makes no progress the stall rule can
+see while it runs. With too low a limit that alert passes from watcher
+to watcher, each handover paying for another model call, logging an
+ERROR and paging, and if it is that slow on every watcher it never
+completes. A sync that slow on every watcher holds up the whole queue
+the same way, because a watcher syncs as soon as it takes the lease.
+
+### Known limits you can meet
+
+- **A second results row.** A watcher that loses the lease between an
+  alert's two writes, after pushing the result and before writing the
+  status (killed, cut off, or refused for a full TTL), leaves the alert
+  open, and a different watcher that takes over investigates it again
+  and pushes a second row. A restart under the same instance id resumes
+  the run instead, and pushes nothing twice.
+- **An alert without its case and page.** An active watcher killed right
+  after writing the status leaves the alert acknowledged or closed and
+  never opens its case or sends its page. Only open alerts are fetched,
+  so nobody comes back to it. An automatic closure can lose its closure
+  record the same way. One watcher without `--lease` has the same gap.
+- **A lapse that does not page.** When a stall release cannot land, the
+  lease lapses a TTL later and the standby that takes it does not page.
+  The stalled watcher's ERROR line is then the only trace of the hang.
+- **A fresh look at every interrupted run.** A watcher that takes the
+  lease after another instance held it marks every run it left
+  interrupted `lost`, including runs nobody else touched, and
+  investigates those alerts afresh if they are still open. Turning
+  `--lease` on for the first time costs the same.
+
+The whole list, with the reasons, is under
+[Known limits](../docs/design/operations.md#known-limits) in the design
+notes.
 
 ## Reading the log
 
@@ -295,8 +523,8 @@ secrets, not with the data).
 | Code | Meaning | Right response |
 |---|---|---|
 | 0 | clean end: one-shot commands, and a **drained stop** of `--watch` (SIGTERM finished the in-flight alert and exited) | none |
-| 1 | configuration error (missing/invalid key, bad `WEBHOOK_URL`) — printed as one line, at startup. With `HISTORY_BACKEND=elastic`, a memory index that cannot be reached at startup lands here too: the desk refuses to begin with no memory rather than begin with a blank one | fix `.env`, start again. If the message names the memory index, the cluster is the problem — the supervisor will keep retrying until the start limit turns it into a failed unit |
-| 2 | two distinct causes, easy to tell apart: an **instant** exit 2 with a usage message is argparse rejecting a flag (fix the command); an exit 2 after ~30 minutes is **the watchdog giving up** on systemic failure (fetch crashing, or 2+ distinct alerts all failing) | typo: fix the flag. Watchdog: the supervisor restarts it; if it exits 2 again, read the log (stderr — `journalctl`/`docker logs` capture it): the cause is printed every cycle |
+| 1 | configuration error (missing/invalid key, bad `WEBHOOK_URL`) — printed as one line, at startup. With `HISTORY_BACKEND=elastic`, a memory index that cannot be reached at startup lands here too: the desk refuses to begin with no memory rather than begin with a blank one. With `--lease`, so do a lease setting that breaks a rule and a lease index the key may not use, each on a line beginning `--lease:`. For the lease, a cluster that cannot be reached is an outage and not a configuration error: the watcher starts standing by and pages as in any outage | fix `.env`, start again. If the message names the memory index, the cluster is the problem — the supervisor will keep retrying until the start limit turns it into a failed unit. If it names the lease index, give the key the privileges it lists, or fix the setting it names: `ELASTIC_URL`, `ELASTIC_API_KEY` or a proxy variable |
+| 2 | four causes, told apart by what comes just before the exit: an **instant** exit 2 with a usage message is argparse rejecting a flag (fix the command); `Watch loop exiting: ...` after ~30 minutes is **the watchdog giving up** on systemic failure (fetch crashing, 2+ distinct alerts all failing, or a lease it cannot confirm); `Standby exiting: ...` after thirty poll intervals is **a standby giving up**, because in none of them could it have taken over; and `The lease renewer is not running ...`, found at the active watcher's next check of the lease, is **a renewer that died**, after which the lease is released for a standby | typo: fix the flag. The others: the supervisor restarts it; if it exits 2 again, read the log (stderr — `journalctl`/`docker logs` capture it): the active watcher prints its cause every cycle, and a standby names its cause in the `What failed:` sentence of its heartbeat and its `Standby exiting: ...` line. A renewer that died is a bug: keep that log |
 | 130 | operator Ctrl+C | none |
 | 143 | SIGTERM outside a drain: a **second** signal during a watch drain (immediate stop on request), a signal arriving during watch *startup* before the drain handler is installed, or a signal to a one-shot command. In each case the process dies **by** the signal, which systemd counts as a clean stop (no `SuccessExitStatus=` needed) | none — this is what an impatient (or non-watch) stop looks like |
 
@@ -342,6 +570,60 @@ announced the same way (`HEALTH: recovered — work is completing again
 after N sick cycle(s)`), at WARNING too, so a `journalctl -p warning`
 view that saw the outage start also sees it end.
 
+### Pages with `--lease`
+
+**The active watcher** pages as above. When it cannot confirm its lease,
+the cycle ends there with an ERROR, `Could not confirm the lease in
+<lease index>, so this cycle ends here (no alert is at fault): ...`, and
+a cycle that ends this way before it has completed an investigation
+counts like a failed fetch. That failure names no alert, so the
+unhealthy page and the goodbye page end with a sentence saying what
+failed, for example `What failed: confirming the lease in
+soc-copilot-leases (HTTP 503).` Its heartbeat and its `Watch loop
+exiting: ...` line do not carry that sentence, and a streak of failing
+alerts keeps the wording above.
+
+**A standby** pages about whether it could take over if it had to. It
+reports once per poll interval, and an interval is sick when no read of
+the lease worked in it or a step it tried failed. After three sick
+intervals in a row it pages `🤒 soc-copilot standby is unhealthy: N
+intervals in a row it could not have taken over. What failed: ... If no
+watcher holds the lease, nobody is working the queue. Still trying;
+...`, and after thirty it pages `🤒 soc-copilot standby is exiting ...`,
+with the same two sentences, and exits 2. The `Standby exiting: ...`
+line and its heartbeat, `HEALTH: standby sick streak at N consecutive
+interval(s), pages at 3, exits at 30.`, end with the `What failed:`
+sentence, and its recovery says `HEALTH: recovered:
+this standby can take over again after N sick interval(s).` The steps
+the sentence can name are reading the lease, checking the lease index,
+creating the lease and taking it over, each with the lease index's
+name, and marking interrupted runs lost in the local ledger. Each comes
+with a short reason in parentheses, such as `no answer` or `HTTP 403`,
+and the first time a step fails the log has its whole error in a
+WARNING beginning `While standing by, ...`. A sick standby cannot tell
+whether the queue is worked, because an active watcher on another host
+may be working it well. But every watcher starts as a standby, and so
+does one restarted into an outage. So when no watcher holds the lease,
+after the active watcher's exit in an outage that outlasts it, at a
+start into an outage, or with a lone watcher, these standby pages are
+the outage pages, and nobody is working the queue, as they say.
+
+**A standby that took over after a hang** pages `🤒 soc-copilot: <new
+holder> took the alert queue over from <old holder>, whose watch loop
+stopped making progress. Check <old holder>.` The hung watcher cannot
+page for itself: its lease renewer, which runs on a thread of its own,
+only logs the ERROR `The watch loop has made no progress for ...` and
+releases the lease. Look in the old holder's log for what it was doing
+when its loop stopped. If that was one investigation or one feedback
+sync that runs long, see [When to raise
+`LEASE_STALL_SECONDS`](#when-to-raise-lease_stall_seconds). A loop that
+moves again finds the lease given up and goes back to standing by on its
+own, and one that never moves again needs a restart, after which it
+stands by too. A lone watcher with `--lease` has no standby to take
+over, so once its loop moves again it takes its own lease back, and the
+page names it twice: `host-a took the alert queue over from host-a,
+whose watch loop stopped making progress. Check host-a.`
+
 ## Stopping, restarting, upgrading
 
 Stopping is `docker compose down` / `systemctl stop soc-copilot-watch`.
@@ -383,11 +665,11 @@ verdict.
 
 What makes an alert resumable is the progress ledger, not guesswork: the
 loop writes `started` before it commits to an alert and `completed` once
-every effect has landed, and only a `started` with no `completed` is
-resumed. The record it resumes must come from that same attempt: each
-attempt's id is written on its `started` line and on the investigation
-record it produces, and the two must match. Two consequences worth
-knowing:
+every effect has landed, and only an alert whose latest entry is
+`started` is resumed. The record it resumes must come from that same
+attempt: each attempt's id is written on its `started` line and on the
+investigation record it produces, and the two must match. Two
+consequences worth knowing:
 
 - **Re-opening an alert in Elastic to demand a second look always
   works.** A completed alert that comes back is investigated afresh, at
@@ -404,6 +686,18 @@ knowing:
   watch service will not later commit that dry run's verdicts, even when
   the watch loop's own attempt on the same alert fails before recording.
 
+With `--lease` the ledger has a third entry, `lost`. Right before a
+watcher writes the lease under its own name, by creating it or by taking
+it over from any holder but its own instance id, it appends `lost` for
+every alert whose latest entry is `started` and logs a WARNING, `Marked
+N interrupted run(s) lost, because this standby is about to take the
+lease on ...`. Another watcher may have worked those alerts while this
+one stood by, so none of them is resumed, and any still open gets a
+fresh investigation. A watcher that cannot write those lines does not
+take the lease and tries again at its next read. Taking the lease over
+from its own instance id, as after a restart of its own, skips this, so
+a lone watcher still finishes what a crash interrupted.
+
 Resuming is additionally bounded to `RESUME_WINDOW_MINUTES` of the
 original investigation (default 30; set `RESUME_WINDOW_MINUTES=0` in
 `.env` to disable it) and never happens once an analyst has ruled on the
@@ -415,6 +709,31 @@ does write the ledger's `completed` line, and (if the resumed verdict
 qualifies under `--auto-close`) a closure record and the case/page the
 interrupted run still owed.
 
+With `--lease`, stopping the active watcher also hands the queue over:
+once its drain is over it releases the lease, and a standby takes it
+over within about ten seconds when the release lands. A crash, a second
+SIGTERM or the SIGKILL at the end of the grace leaves the lease
+unreleased, and a standby takes it over a TTL after the last renewal
+instead (see [How long a failover takes](#how-long-a-failover-takes)). A
+standby has nothing in flight, so it stops at once and exits 0, though
+it logs the same `Stopped cleanly: drained in-flight work; ...` line as
+a watcher that drained.
+
+A lone watcher with `--lease` that is restarted after a crash finds its
+last process's lease unreleased, under a token it does not know, and
+waits a full TTL from its first read before it takes the lease back:
+about five minutes with the default TTL, on top of the unit's own
+`RestartSec=60` under systemd. Then it resumes the interrupted run as
+above, if the run is still inside `RESUME_WINDOW_MINUTES`, and the
+window rule under [The lease settings](#the-lease-settings) makes room
+for this wait. After a clean stop it finds the lease released under its
+own instance id and takes it back at once. After an exit 2 from the
+watchdog or a dead renewer, or anything else that releases with `error`,
+such as a Ctrl+C to a watcher you started by hand in a terminal, it logs
+`Standing by: this instance, <id>, released the lease on ...` and waits
+20 seconds first, which is there to let a standby go before the watcher
+that was sick.
+
 Upgrades
 are: stop, pull/rebuild, start; there are no migrations — the history
 files are append-only JSONL that new code reads as-is (records from
@@ -423,6 +742,11 @@ One visible effect of upgrading to a version that stamps attempt ids: an
 alert whose run was interrupted before the upgrade gets a fresh
 investigation instead of a resume, because its ledger line and record
 carry no attempt id.
+
+With standbys, upgrade the standbys first, one at a time, and the
+active watcher last. Each standby comes back as a standby, and stopping
+the active watcher then hands the queue to an upgraded watcher within
+seconds of its drain, so the queue changes hands only once.
 
 ## Rotating the history
 

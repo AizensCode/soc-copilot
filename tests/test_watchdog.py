@@ -807,3 +807,66 @@ async def test_the_cycle_wires_the_configured_resume_window_into_the_loop(
     await _run_watch_cycle(copilot2, source2, set(), dog, _cycle_args())
 
     assert copilot2.investigated == ["A2"]           # paid for a fresh look
+
+
+# --- causes, and the standby's wording ---------------------------------------
+
+
+def test_a_streak_remembers_what_failed_until_it_ends():
+    dog = Watchdog()
+    dog.observe(CycleReport(crashed=True, causes=("a (HTTP 503)",)))
+    dog.observe(CycleReport(crashed=True, causes=("b (no answer)", "a (HTTP 503)")))
+    assert dog.streak_causes == ("a (HTTP 503)", "b (no answer)")
+    dog.observe(_healthy())
+    assert dog.streak_causes == ()
+
+
+@pytest.mark.parametrize("causes, failed", [
+    ((), ""),
+    (("confirming the lease in soc-copilot-leases (HTTP 503)",),
+     " What failed: confirming the lease in soc-copilot-leases (HTTP 503)."),
+])
+async def test_the_active_pages_only_gain_what_failed(monkeypatch, causes, failed):
+    from soc_copilot.main import _judge
+
+    _configure_webhook(monkeypatch)
+    dog, sick = Watchdog(page_after=1, exit_after=2), CycleReport(crashed=True, causes=causes)
+    await _judge(dog, sick)
+    with pytest.raises(SystemExit):
+        await _judge(dog, sick)
+    assert [p["summary"] for p in _CapturingWebhook.posted] == [
+        "soc-copilot watch loop is unhealthy: 1 consecutive cycles completed no work. "
+        f"Still retrying; will exit for a supervisor restart if this persists.{failed}",
+        "soc-copilot watch loop is exiting after 2 consecutive failed cycles so a "
+        f"supervisor can restart it.{failed}",
+    ]
+
+
+async def test_every_standby_line_speaks_for_a_standby(monkeypatch, caplog):
+    from soc_copilot.main import WatchdogExit, _judge
+
+    _configure_webhook(monkeypatch)
+    dog = Watchdog(page_after=2, exit_after=4)
+    sick = CycleReport(crashed=True, causes=("marking interrupted runs lost in the local ledger (OSError)",))
+    failed = "What failed: marking interrupted runs lost in the local ledger (OSError)."
+    for _ in range(3):
+        await _judge(dog, sick, standby=True)
+    with pytest.raises(WatchdogExit) as caught:
+        await _judge(dog, sick, standby=True)
+    assert caught.value.code == 2
+    for _ in range(2):                                  # recovered, then simply healthy
+        await _judge(dog, CycleReport(), standby=True)
+    nobody = "If no watcher holds the lease, nobody is working the queue."     # every watcher may be a standby
+    assert [p["summary"] for p in _CapturingWebhook.posted] == [
+        f"soc-copilot standby is unhealthy: 2 intervals in a row it could not have taken over. {failed} "
+        f"{nobody} Still trying; will exit for a supervisor restart if this persists.",
+        "soc-copilot standby is exiting after 4 intervals in a row in which it could not have taken "
+        f"over, so a supervisor can restart it. {failed} {nobody}",
+    ]
+    said = [(r.levelname, r.getMessage()) for r in caplog.records if "paged webhook" not in r.getMessage()]
+    assert said == [
+        ("WARNING", f"HEALTH: standby sick streak at 1 consecutive interval(s), pages at 2, exits at 4. {failed}"),
+        ("WARNING", f"HEALTH: standby sick streak at 3 consecutive interval(s), paged at 2, exits at 4. {failed}"),
+        ("ERROR", f"Standby exiting: 4 intervals in a row it could not have taken over. {failed}"),
+        ("WARNING", "HEALTH: recovered: this standby can take over again after 4 sick interval(s)."),
+    ]

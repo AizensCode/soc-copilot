@@ -11,7 +11,7 @@
     # whose investigation passes the closure policy (high-confidence
     # false positive, no escalation/injection/campaign) are closed
     # autonomously instead of acknowledged.
-    uv run soc-copilot --watch [interval_seconds] [--agentic] [--auto-close] [--case] [--notify] [--dedup [WINDOW_H]]
+    uv run soc-copilot --watch [interval_seconds] [--agentic] [--auto-close] [--case] [--notify] [--dedup [WINDOW_H]] [--lease]
 
     --dedup suppresses near-duplicate repeats of recent high-confidence
     false positives instead of re-investigating them (soc_copilot/dedup.py
@@ -86,19 +86,24 @@
 """
 import argparse
 import asyncio
+import functools
 import json
 import logging
 import os
 import signal
 import sys
 import uuid
+from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from pathlib import Path
 
 from .copilot import SOCCopilot
 from .dedup import DEFAULT_WINDOW_HOURS as DEDUP_WINDOW_HOURS
+from .lease import LeaseError, LeaseLost, LeaseManager, RenewerDied, settings_problem
 from .logsetup import alert_context, configure_logging
 from .models import Alert, Investigation
 from .rotate import DEFAULT_RETENTION_DAYS as ROTATE_RETENTION_DAYS
+from .standby import READ_SECONDS, Standby, Takeover
 from .watchdog import CycleReport, Watchdog
 
 # The CLI's voice (configured in cli() via logsetup.configure_logging —
@@ -121,7 +126,7 @@ USAGE = (
     "Usage:\n"
     "  soc-copilot <path/to/alert.json> [--agentic] [--tiered] [--report [out.html]] [--case] [--debug [out.json]]\n"
     "  soc-copilot --from-elastic [N] [--agentic] [--tiered] [--push] [--report] [--case]\n"
-    "  soc-copilot --watch [interval_seconds] [--agentic] [--tiered] [--auto-close] [--case] [--notify] [--dedup [WINDOW_H]]\n"
+    "  soc-copilot --watch [interval_seconds] [--agentic] [--tiered] [--auto-close] [--case] [--notify] [--dedup [WINDOW_H]] [--lease]\n"
     "  soc-copilot --sync-feedback\n"
     "  soc-copilot --scorecard\n"
     "  soc-copilot --tuning-report [DAYS]\n"
@@ -929,6 +934,12 @@ def _parse_args(argv: list[str]) -> tuple[str, argparse.Namespace]:
             help="suppress near-duplicate repeats of recent high-confidence "
                  "false positives instead of re-investigating them",
         )
+        p.add_argument(
+            "--lease", action="store_true",
+            help="share the queue with other --lease watchers: one holds its "
+                 "lease in Elasticsearch and works, the others stand by and "
+                 "take over when it stops, dies or hangs",
+        )
         return "watch", p.parse_args(rest)
 
     if cmd == "--ask":
@@ -1254,6 +1265,7 @@ async def _work_alert(
     case: bool,
     dedup_window: int | None,
     resume_window: int = 0,
+    fence: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """Work ONE alert from the watch queue: investigate (or resume an
     interrupted run, or borrow a dedup-suppressed conclusion), push the
@@ -1305,6 +1317,24 @@ async def _work_alert(
     its claim and on the record its investigation writes, and only a
     matching pair is resumed. A resume claims the alert again under the
     interrupted attempt's id, so a crash mid-resume stays resumable.
+
+    With a lease, `fence` renews it right before step 1 and right before
+    step 2, so nothing is delivered on a lease nobody could confirm. The
+    first comes once the conclusion is in hand and the auto-close
+    decision is made, ahead of a resume's search for its own row as well
+    as the push, so it guards the fresh, resumed and borrowed paths
+    alike. Two are enough. A fence that passes has written a new version
+    of the lease, a standby takes over no earlier than a full TTL after
+    that write was sent, and MIN_TTL_SECONDS (soc_copilot/lease.py)
+    makes every TTL long enough for a fence and the step it guards to
+    finish, as long as only watchers write the lease. So a lease lost at
+    the first fence has delivered nothing of the alert, and one lost at
+    the second only its results row. After step 2 nothing asks for the
+    lease again: the status write is made with refresh=true and only
+    open alerts are fetched, so a watcher that takes over no longer sees
+    this alert, and nobody else would record its closure, open its case
+    or send its page. A fence raises LeaseLost or LeaseError, which end
+    the cycle and fail no alert (see _watch_once).
     """
     from .closure import should_auto_close
 
@@ -1352,6 +1382,8 @@ async def _work_alert(
     close, reason = (
         should_auto_close(investigation) if auto_close else (False, None)
     )
+    if fence is not None:
+        await fence("nothing of this alert was delivered")
     # A resumed run may already have pushed before it died — the push is
     # the write immediately before the status write it never reached. /_doc
     # mints a new id every time, so an unconditional re-push would index a
@@ -1372,6 +1404,8 @@ async def _work_alert(
             auto_closed=close,
             closure_reason=reason,
         )
+    if fence is not None:
+        await fence("only this alert's results row was delivered")
     await source.set_alert_status(
         doc_id, "closed" if close else "acknowledged"
     )
@@ -1517,6 +1551,7 @@ async def _watch_once(
     dedup_window: int | None,
     resume_window: int = 0,
     stop: asyncio.Event | None = None,
+    lease: LeaseManager | None = None,
 ) -> CycleReport:
     """One poll cycle: fetch open alerts, work the fresh ones in priority
     order. A single alert's failure is contained to that alert — logged,
@@ -1530,6 +1565,16 @@ async def _watch_once(
     testable: the per-alert catch below is exactly the spot that
     swallows an every-alert failure (expired API key) so quietly that
     only these counts can surface it.
+
+    With a `lease`, the cycle confirms it before the fetch and before
+    each alert, hands each alert the lease's fence (see _work_alert),
+    and stamps the lease's progress once an alert is done with, however
+    it went. What a check or a fence raises ends the cycle and is no
+    alert's failure. A lost lease leaves the report as it stands. One
+    that could not be confirmed is an ERROR naming the lease index, and
+    the report is crashed unless an alert was worked. A renewer found
+    dead is an ERROR and then SystemExit(2), the one other way out of
+    here.
     """
     report = CycleReport()
     if stop is not None and stop.is_set():
@@ -1540,47 +1585,116 @@ async def _watch_once(
         # (review catch).
         log.warning("Draining for shutdown: skipping this poll cycle.")
         return report
-    hits = await source.fetch_alert_hits(limit=10, status="open")
-    fresh = [(d, a) for d, a in hits if d not in seen]
-    prioritized = _prioritize(copilot, fresh)
-    for worked_ahead, (doc_id, alert, why) in enumerate(prioritized):
-        # The drain point: a stop landing mid-alert lets THAT alert
-        # finish (its model call is already paid for; the write ordering
-        # completes it honestly), and everything behind it stays open in
-        # Elastic for the next start. Checked between alerts only —
-        # in-flight work is never cancelled.
-        if stop is not None and stop.is_set():
-            log.warning(
-                "Draining for shutdown: leaving %d fresh alert(s) "
-                "unstarted — they stay open in Elastic for the next "
-                "start.", len(prioritized) - worked_ahead,
-            )
-            break
-        # The correlation id: every line logged while THIS alert is being
-        # worked — the mode line, tool chatter, the failure — carries its
-        # id in JSON mode, so one alert's story greps out of the night.
-        with alert_context(alert.alert_id):
-            log.info(
-                "\n=== %s — %s [priority: %s] ===",
-                alert.alert_id, alert.title, why,
-            )
-            try:
-                outcome = await _work_alert(
-                    copilot, source, doc_id, alert, seen,
-                    agentic=agentic, tiered=tiered, auto_close=auto_close,
-                    notify=notify, case=case, dedup_window=dedup_window,
-                    resume_window=resume_window,
+    fence = lease.fence if lease is not None else None
+    # The alert being worked, so that the line about a fence that stopped
+    # it, said below and outside its block, still carries its id.
+    in_flight = None
+    try:
+        # The lease is confirmed before the fetch and before each alert,
+        # so no model call starts on a lease that could not be confirmed
+        # a moment earlier. Each check comes after its stop check: against
+        # a silent cluster it can spend ~41s of the supervisor's grace too.
+        if lease is not None:
+            await lease.hold_check()
+            # A stop may land while the check is out, which can take ~41s,
+            # and a drain starts nothing new, not even a fetch. So the
+            # stop is looked at again here.
+            if stop is not None and stop.is_set():
+                log.warning("Draining for shutdown: skipping this poll cycle.")
+                return report
+        hits = await source.fetch_alert_hits(limit=10, status="open")
+        fresh = [(d, a) for d, a in hits if d not in seen]
+        prioritized = _prioritize(copilot, fresh)
+        for worked_ahead, (doc_id, alert, why) in enumerate(prioritized):
+            # The drain point: a stop landing mid-alert lets THAT alert
+            # finish (its model call is already paid for; the write ordering
+            # completes it honestly), and everything behind it stays open in
+            # Elastic for the next start. Checked between alerts only —
+            # in-flight work is never cancelled.
+            if stop is not None and stop.is_set():
+                log.warning(
+                    "Draining for shutdown: leaving %d fresh alert(s) "
+                    "unstarted — they stay open in Elastic for the next "
+                    "start.", len(prioritized) - worked_ahead,
                 )
-                if outcome == "borrowed":
-                    report.borrowed += 1
-                elif outcome == "resumed":
-                    report.resumed += 1
-                else:
-                    report.worked += 1
-            except Exception as e:
-                report.failed += 1
-                report.failed_ids.add(alert.alert_id)
-                log.error("FAILED (will retry next cycle): %s", e)
+                break
+            if lease is not None:
+                await lease.hold_check()
+                # Looked at again for the same reason as before the fetch:
+                # a stop that landed while the check was out leaves this
+                # alert and those behind it unstarted.
+                if stop is not None and stop.is_set():
+                    log.warning(
+                        "Draining for shutdown: leaving %d fresh alert(s) "
+                        "unstarted — they stay open in Elastic for the next "
+                        "start.", len(prioritized) - worked_ahead,
+                    )
+                    break
+            # The correlation id: every line logged while THIS alert is being
+            # worked — the mode line, tool chatter, the failure — carries its
+            # id in JSON mode, so one alert's story greps out of the night.
+            with alert_context(alert.alert_id):
+                in_flight = alert.alert_id
+                log.info(
+                    "\n=== %s — %s [priority: %s] ===",
+                    alert.alert_id, alert.title, why,
+                )
+                try:
+                    outcome = await _work_alert(
+                        copilot, source, doc_id, alert, seen,
+                        agentic=agentic, tiered=tiered, auto_close=auto_close,
+                        notify=notify, case=case, dedup_window=dedup_window,
+                        resume_window=resume_window, fence=fence,
+                    )
+                    if outcome == "borrowed":
+                        report.borrowed += 1
+                    elif outcome == "resumed":
+                        report.resumed += 1
+                    else:
+                        report.worked += 1
+                except (LeaseLost, LeaseError, RenewerDied):
+                    # The lease's, never this alert's: they end the cycle
+                    # below. Counted here, they would send the operator to
+                    # fix an alert in Elastic.
+                    raise
+                except Exception as e:
+                    report.failed += 1
+                    report.failed_ids.add(alert.alert_id)
+                    log.error("FAILED (will retry next cycle): %s", e)
+                finally:
+                    # Finishing an alert is progress whatever became of
+                    # it: the stall rule counts from the last stamp, and
+                    # an alert that failed slowly is no hung loop.
+                    if lease is not None:
+                        lease.stamp()
+            in_flight = None
+    except LeaseLost as e:
+        # Another watcher has the queue now, or this one let it go. The
+        # line says who has it or why it was let go, and what of an alert
+        # in flight was delivered.
+        with alert_context(in_flight) if in_flight else nullcontext():
+            log.warning("%s", e)
+    except LeaseError as e:
+        # Crashed unless an alert was worked: borrowed and resumed ones
+        # prove nothing about the pipeline (soc_copilot/watchdog.py), and
+        # a crashed streak is systemic, so the page and the exit apply,
+        # and the cause lets them name the lease index.
+        with alert_context(in_flight) if in_flight else nullcontext():
+            log.error(
+                "Could not confirm the lease in %s, so this cycle ends "
+                "here (no alert is at fault): %s", lease.index.name, e,
+            )
+        report.crashed = report.worked == 0
+        report.causes += (
+            f"confirming the lease in {lease.index.name} ({e.brief})",
+        )
+    except RenewerDied as e:
+        # Nothing would keep the lease renewed between the checks, so it
+        # could lapse under an alert being worked, and a supervisor starts
+        # this watcher afresh. A plain SystemExit, not the watchdog's, so
+        # that the release on the way out gives the reason `error`.
+        log.error("%s", e)
+        raise SystemExit(2) from e
     return report
 
 
@@ -1621,12 +1735,27 @@ async def _page_watch_health(text: str) -> None:
         log.error("HEALTH: could not page webhook (%s) — %s", e, text)
 
 
+class WatchdogExit(SystemExit):
+    """The watchdog's exit 2. A SystemExit, so the process still exits 2
+    for a supervisor to restart, but a type of its own, so a lease
+    released on the way out can name the watchdog as the reason."""
+
+
+def _what_failed(causes: tuple[str, ...]) -> str:
+    """The sentence a health line carries to name what failed outside any
+    single alert. Empty without causes, so a streak of failing alerts
+    keeps its old wording."""
+    return f" What failed: {'; '.join(causes)}." if causes else ""
+
+
 async def _act_on_watch_health(
     action: str | None,
     sick_cycles: int,
     *,
     systemic: bool = True,
     stuck_ids: frozenset[str] = frozenset(),
+    causes: tuple[str, ...] = (),
+    standby: bool = False,
 ) -> None:
     """Carry out the watchdog's verdict. Split from the loop shell so the
     page-once and exit-nonzero behaviors are pinned by tests rather than
@@ -1638,13 +1767,32 @@ async def _act_on_watch_health(
     alert) pages and then HOLDS — observe() never returns "exit" for it —
     so promising "will exit for a supervisor restart" there asserts a
     restart that never comes to the one person acting on the page
-    (review catch)."""
+    (review catch).
+
+    A standby has pages of its own. It completes no work, so they speak
+    of taking over instead. It works no alerts, so its sick intervals
+    are all crashed and its streak is always systemic: it needs no stuck
+    page. A failed lease request or a standby's failed step names no
+    alert, so the pages that promise or announce an exit say what
+    failed. They also say what a standby cannot tell: whether anybody
+    works the queue. In an outage that outlasts the active watcher's
+    exit, or at a start into one, every watcher is a standby."""
+    failed = _what_failed(causes)
     if action == "page":
-        if systemic:
+        if standby:
+            await _page_watch_health(
+                f"soc-copilot standby is unhealthy: {sick_cycles} intervals "
+                f"in a row it could not have taken over.{failed} If no "
+                f"watcher holds the lease, nobody is working the queue. "
+                f"Still trying; will exit for a supervisor restart if this "
+                f"persists."
+            )
+        elif systemic:
             await _page_watch_health(
                 f"soc-copilot watch loop is unhealthy: {sick_cycles} "
                 f"consecutive cycles completed no work. Still retrying; "
                 f"will exit for a supervisor restart if this persists."
+                f"{failed}"
             )
         else:
             ids = ", ".join(sorted(stuck_ids)) or "one alert"
@@ -1656,16 +1804,29 @@ async def _act_on_watch_health(
                 f"if more alerts start failing."
             )
     elif action == "exit":
-        await _page_watch_health(
-            f"soc-copilot watch loop is exiting after {sick_cycles} "
-            f"consecutive failed cycles so a supervisor can restart it."
-        )
-        log.error(
-            "Watch loop exiting: %d consecutive cycles completed no work. "
-            "A supervisor (systemd/docker) should restart the process; "
-            "without one, restart it manually.", sick_cycles,
-        )
-        raise SystemExit(2)
+        if standby:
+            await _page_watch_health(
+                f"soc-copilot standby is exiting after {sick_cycles} "
+                f"intervals in a row in which it could not have taken "
+                f"over, so a supervisor can restart it.{failed} If no "
+                f"watcher holds the lease, nobody is working the queue."
+            )
+            log.error(
+                "Standby exiting: %d intervals in a row it could not have "
+                "taken over.%s", sick_cycles, failed,
+            )
+        else:
+            await _page_watch_health(
+                f"soc-copilot watch loop is exiting after {sick_cycles} "
+                f"consecutive failed cycles so a supervisor can restart it."
+                f"{failed}"
+            )
+            log.error(
+                "Watch loop exiting: %d consecutive cycles completed no "
+                "work. A supervisor (systemd/docker) should restart the "
+                "process; without one, restart it manually.", sick_cycles,
+            )
+        raise WatchdogExit(2)
 
 
 async def _run_watch_cycle(
@@ -1675,14 +1836,17 @@ async def _run_watch_cycle(
     watchdog: Watchdog,
     args: argparse.Namespace,
     stop: asyncio.Event | None = None,
+    *,
+    lease: LeaseManager | None = None,
 ) -> None:
     """One SUPERVISED cycle: work the queue, report to the watchdog, act.
 
     This is the seam that keeps the health wiring testable — the crash
     path (a failed fetch becomes a crashed CycleReport, never a healthy
-    one) and the observe→act handoff both live here, not in the infinite
-    loop (review catch: as shell code, a mutant discarding the action
-    survived every test).
+    one) lives here, and the active watcher's observe→act handoff is
+    reached only from here, through _judge, not from the infinite loop
+    (review catch: as shell code, a mutant discarding the action survived
+    every test). A standby's reports go through _judge from _stand_by.
     """
     from .config import settings
 
@@ -1697,7 +1861,7 @@ async def _run_watch_cycle(
             agentic=args.agentic, tiered=args.tiered,
             auto_close=args.auto_close, notify=args.notify,
             case=args.case, dedup_window=args.dedup,
-            resume_window=resume_window, stop=stop,
+            resume_window=resume_window, stop=stop, lease=lease,
         )
     except Exception as e:
         report = CycleReport(crashed=True)
@@ -1721,17 +1885,39 @@ async def _run_watch_cycle(
         # — or raise the watchdog's exit(2) — during an operator stop
         # that is about to exit 0. The watchdog judges full cycles only.
         return
+    if lease is not None and not lease.held:
+        # Nor is a cycle that ended without the lease: the queue is
+        # another watcher's now, or about to be. Cut short by that, a
+        # quiet cycle would fake a recovery, as a drained one would, and
+        # a sick one would count against the role this watcher is leaving.
+        return
+    await _judge(watchdog, report)
+
+
+async def _judge(
+    watchdog: Watchdog, report: CycleReport, *, standby: bool = False
+) -> None:
+    """Show the watchdog one report, then log and act on its verdict.
+
+    One place for both roles, so a standby (`standby=True`) is judged the
+    same way as the active watcher and only the wording of its lines
+    differs."""
     prev_sick = watchdog.consecutive_sick
     action = watchdog.observe(report)
-    _log_watch_health(watchdog, action, prev_sick)
+    _log_watch_health(watchdog, action, prev_sick, standby=standby)
     await _act_on_watch_health(
         action, watchdog.consecutive_sick,
         systemic=watchdog.systemic, stuck_ids=watchdog.streak_failed_ids,
+        causes=watchdog.streak_causes, standby=standby,
     )
 
 
 def _log_watch_health(
-    watchdog: Watchdog, action: str | None, prev_sick: int
+    watchdog: Watchdog,
+    action: str | None,
+    prev_sick: int,
+    *,
+    standby: bool = False,
 ) -> None:
     """The heartbeat between the thresholds. The page (at 3) and the
     exit (at 30) each announce themselves, but the 26 cycles between
@@ -1743,8 +1929,18 @@ def _log_watch_health(
     down to a supervisor restart — or one poisoned alert that pages and
     holds forever). Recovery is announced at the same WARNING level the
     sickness was, so a level-filtered view that saw the outage start
-    also sees it end."""
+    also sees it end.
+
+    A standby's lines count intervals and speak of taking over, since it
+    completes no work. Its streak is always systemic, so its heartbeat
+    gives the exit threshold instead of a scope, and names what failed."""
     if prev_sick and not watchdog.consecutive_sick:
+        if standby:
+            log.warning(
+                "HEALTH: recovered: this standby can take over again after "
+                "%d sick interval(s).", prev_sick,
+            )
+            return
         log.warning(
             "HEALTH: recovered — work is completing again after %d sick "
             "cycle(s).", prev_sick,
@@ -1752,6 +1948,21 @@ def _log_watch_health(
         return
     if action is not None or not watchdog.consecutive_sick:
         return  # page/exit speak for themselves; healthy needs no pulse
+    # After the threshold, the page already fired (or was attempted and
+    # said so at ERROR) — phrasing it as still ahead would misreport the
+    # outage's own timeline (review catch).
+    page_word = (
+        "paged at" if watchdog.consecutive_sick >= watchdog.page_after
+        else "pages at"
+    )
+    if standby:
+        log.warning(
+            "HEALTH: standby sick streak at %d consecutive interval(s), "
+            "%s %d, exits at %d.%s",
+            watchdog.consecutive_sick, page_word, watchdog.page_after,
+            watchdog.exit_after, _what_failed(watchdog.streak_causes),
+        )
+        return
     if watchdog.systemic:
         scope = (
             f"systemic — exits for a supervisor restart at "
@@ -1763,17 +1974,273 @@ def _log_watch_health(
             f"confined to {ids} — pages then holds; a lone failing alert "
             f"never exits the desk (ack or fix it in Elastic)"
         )
-    # After the threshold, the page already fired (or was attempted and
-    # said so at ERROR) — phrasing it as still ahead would misreport the
-    # outage's own timeline (review catch).
-    page_word = (
-        "paged at" if watchdog.consecutive_sick >= watchdog.page_after
-        else "pages at"
-    )
     log.warning(
         "HEALTH: sick streak at %d consecutive cycle(s), %s %d (%s).",
         watchdog.consecutive_sick, page_word, watchdog.page_after, scope,
     )
+
+
+async def _open_lease(source, holder: str) -> LeaseManager:
+    """This watcher's lease manager, once a startup check has shown that
+    the key can do everything leasing will ask of it.
+
+    A wrong ELASTIC_URL, a bad key or a missing privilege stays wrong
+    however long the watcher waits, so it exits 1 here, and not when the
+    holder dies and the first takeover is refused. An outage passes, so
+    the watcher starts standing by without the check: its reads fail
+    until the cluster answers, and its watchdog pages and exits as for a
+    watcher whose fetch fails.
+    """
+    # http_client is looked up on the module when this runs, so that a
+    # test can hand the lease a stand-in for the cluster.
+    from .config import settings
+    from .lease import LeaseIndex, http_client
+
+    index = LeaseIndex(
+        source.url, source.api_key, settings.ELASTIC_LEASE_INDEX,
+        client=http_client(),
+    )
+    # The lease speaks through the shell's voice (soc_copilot/logsetup.py),
+    # also from its renewer's thread, which logging allows.
+    lease = LeaseManager(
+        index,
+        alerts_index=source.alerts_index,
+        holder=holder,
+        ttl=settings.LEASE_TTL_SECONDS,
+        stall=settings.LEASE_STALL_SECONDS,
+        say=log.log,
+    )
+    try:
+        # In a worker thread, like every lease request: one can block for
+        # ~41s, and a blocked loop cannot hear a stop.
+        await asyncio.to_thread(lease.check_access)
+    except LeaseError as e:
+        if e.outage:
+            log.warning(
+                "The cluster is down or overloaded, so this watcher starts "
+                "standing by without the startup check of the lease index: "
+                "%s", e,
+            )
+            return lease
+        hint = ""
+        if e.brief in ("HTTP 401", "HTTP 403"):
+            hint = (
+                f" The key needs read, write and view_index_metadata on "
+                f"{index.name}, plus create_index unless the index exists."
+            )
+        log.error("--lease: %s%s", e, hint)
+        sys.exit(1)
+    return lease
+
+
+async def _work_queue(
+    copilot: SOCCopilot,
+    source,
+    seen: set[str],
+    watchdog: Watchdog,
+    args: argparse.Namespace,
+    stop: asyncio.Event,
+    *,
+    feedback: bool = False,
+    lease: LeaseManager | None = None,
+) -> None:
+    """The active watcher's loop: sync analyst feedback when it is due,
+    run one supervised cycle, sleep, and again. Without a lease it is the
+    whole watch loop and ends only on a stop. With one it is a tenure's
+    work, and it also ends once the lease is no longer held.
+
+    It runs no hold check of its own. _watch_once catches what its checks
+    raise, and one raised here would escape _run_watch, where cli would
+    call it a configuration error. A poll that fails is the watchdog's
+    business, as it is without a lease, and never ends the tenure.
+
+    The record of the last sync starts empty on every call, so every
+    tenure begins with a sync: a standby syncs nothing, and its first
+    alerts are then worked with the rulings that came back while it stood
+    by. Under a lease the progress is stamped before and after the sync,
+    because the stall rule counts from the last stamp and a slow sync is
+    no hung loop.
+    """
+    import time
+
+    last_feedback_sync = float("-inf")
+    # Under a lease, a cycle that lost it, or a pause that its loss cut
+    # short, ends the tenure's work here.
+    while lease is None or lease.held:
+        if _should_sync_feedback(
+            feedback, stop, last_feedback_sync, time.monotonic()
+        ):
+            last_feedback_sync = time.monotonic()
+            if lease is not None:
+                lease.stamp()
+            try:
+                from .casemgmt import TheHiveClient, sync_dispositions
+
+                changed, _, rejected = await sync_dispositions(
+                    TheHiveClient(), copilot.history
+                )
+                if rejected:
+                    _print_rejected_rulings(rejected)
+                if changed:
+                    log.info("Analyst feedback synced from TheHive:")
+                    known = {
+                        r["alert_id"]
+                        for r in copilot.history.iter_records()
+                    }
+                    _print_rulings(changed, known)
+                    await _annotate_elastic(changed, stop=stop)
+            except Exception as e:
+                log.warning("Feedback sync failed (will retry): %s", e)
+            if lease is not None:
+                lease.stamp()
+        await _run_watch_cycle(
+            copilot, source, seen, watchdog, args, stop=stop, lease=lease
+        )
+        if not await _pause(stop, args.interval, lease):
+            return
+
+
+async def _pause(
+    stop: asyncio.Event, interval: float, lease: LeaseManager | None = None
+) -> bool:
+    """The sleep between two cycles. Returns False once stopped, as
+    _sleep_or_stop does.
+
+    Under a lease it sleeps in slices of at most READ_SECONDS and ends
+    early once the lease is no longer held, lost to another watcher or
+    given up by the stall rule. A watcher whose lease is gone is then
+    back to standing by, and able to take the lease again, within
+    seconds, and not at the end of an interval that may be an hour long.
+    """
+    if lease is None:
+        return await _sleep_or_stop(stop, interval)
+    left = interval
+    while left > 0 and lease.held:
+        nap = min(READ_SECONDS, left)
+        if not await _sleep_or_stop(stop, nap):
+            return False
+        left -= nap
+    # A pause that the lease's loss cut short, or kept from starting,
+    # still reports a stop.
+    return not stop.is_set()
+
+
+async def _stand_by(
+    lease: LeaseManager,
+    history,
+    watchdog: Watchdog,
+    stop: asyncio.Event,
+    interval: float,
+) -> Takeover | None:
+    """One spell of standing by: read the lease every READ_SECONDS, or
+    every poll interval if that is shorter, until this watcher gets it.
+    Returns how it got the lease, or None once stopped.
+
+    Once per poll interval, by the lease's clock, the watchdog judges the
+    standby's report, so a standby that cannot take over pages and exits
+    like a watcher whose fetch fails. A stop ends the spell before
+    anything more is judged: a standby holds nothing, so it exits 0 even
+    in the middle of an outage. An interval that ends in a takeover counts
+    as quiet, so the watchdog is shown an empty report then, and a sick
+    streak ends with its recovery line and not with a page.
+    """
+    standby, since = Standby(lease, history, stop), lease.clock()
+    while True:
+        takeover = await standby.check()
+        if takeover is not None:
+            await _judge(watchdog, CycleReport(), standby=True)
+            return takeover
+        if stop.is_set():
+            return None
+        now = lease.clock()
+        if now - since >= interval:
+            since = now
+            await _judge(watchdog, standby.report(), standby=True)
+        # A stop that lands during this sleep ends the spell at the next
+        # pass, whose check then asks nothing of the cluster.
+        await _sleep_or_stop(stop, min(READ_SECONDS, interval))
+
+
+async def _hold_tenure(
+    lease: LeaseManager,
+    takeover: Takeover,
+    work: Callable[[], Awaitable[None]],
+) -> None:
+    """One tenure: start renewing the lease, say how it was got, work the
+    queue, and let the lease go on every way out.
+
+    The renewer starts before anything slow, such as the page, because
+    until it runs nothing renews the lease. The release gives the reason
+    the tenure ended: `stop` when the work returns, which it does on a
+    stop or once the lease is no longer held, `watchdog` on the watchdog's
+    exit, and `error` on anything else, cancellation included. A lease
+    that was lost has nothing to release, and one given up by the stall
+    rule is released as `stall` (soc_copilot/lease.py). A second SIGTERM,
+    a SIGKILL or a crash leaves the lease to lapse a TTL later.
+    """
+    reason = "error"
+    try:
+        lease.start_tenure()
+        log.warning(
+            "Took the lease on %s: %s. Working the queue.",
+            lease.alerts_index, takeover.describe(),
+        )
+        # This page is how a hung loop reaches a human. Keyed on the reason
+        # and not on how: a takeover whose answer was lost comes back as
+        # "kept", with the reason the lease was taken on.
+        if takeover.reason == "stall":
+            await _page_watch_health(
+                f"soc-copilot: {lease.holder} took the alert queue over from "
+                f"{takeover.previous}, whose watch loop stopped making "
+                f"progress. Check {takeover.previous}."
+            )
+        await work()
+        reason = "stop"
+    except WatchdogExit:
+        reason = "watchdog"
+        raise
+    finally:
+        await lease.end_tenure(reason)
+
+
+async def _take_turns(
+    lease: LeaseManager,
+    history,
+    work: Callable[[Watchdog], Awaitable[None]],
+    stop: asyncio.Event,
+    interval: float,
+) -> None:
+    """Stand by until the lease is got, work under it while it is held,
+    and stand by again, until a stop.
+
+    Each role has its own watchdog, and a change of role switches which
+    one is fed. Each spell standing by gets a fresh one: a spell that ends
+    in a takeover ends its streak with an empty report, and any other ends
+    the process. The active role's watchdog keeps its streak through a
+    spell of up to twice the TTL standing by, so two sick watchers that
+    keep trading the lease, about a TTL apart, still reach a page. After a
+    longer spell it starts afresh, so a streak from a tenure long past
+    cannot turn one sick cycle into a page or an exit.
+
+    Every tenure has ended, through _hold_tenure's finally, before the
+    next spell begins. The renewer counts on that: the renewer of an old
+    tenure, still trying to land a stall release, would otherwise take
+    the next tenure's lease, which carries this process's token too, for
+    its own and release it.
+    """
+    active, left = Watchdog(), None
+    try:
+        while (takeover := await _stand_by(lease, history, Watchdog(), stop, interval)) is not None:
+            if left is not None and lease.clock() - left > 2 * lease.ttl:
+                active = Watchdog()      # too long ago to count toward the same streak
+            await _hold_tenure(lease, takeover, functools.partial(work, active))
+            left = lease.clock()
+    finally:
+        # Ends a tenure that check began and _hold_tenure never got to
+        # run. A lease still being won when a Ctrl+C lands, or one written
+        # with both its answers lost and a stop before or during the next
+        # read, may escape it and lapse a TTL later, as after a crash.
+        await lease.end_tenure("error")
 
 
 async def _run_watch(args: argparse.Namespace) -> None:
@@ -1827,17 +2294,35 @@ async def _run_watch(args: argparse.Namespace) -> None:
     inside the interruptible sleep, both tested seams; in-flight work is
     never cancelled, so the write-ordering contract needs no new cases.
 
-    This shell owns only what cannot run under a test: real construction,
-    the infinite loop, and the feedback-sync timer. Everything the loop
-    DOES is _watch_once/_work_alert — the seam tests/test_watch.py pins,
-    so the ordering contract above is held by tests rather than by
-    careful reading — everything the watchdog DECIDES and the health
-    actions DO is pinned the same way (tests/test_watchdog.py), and the
-    stop path (drain point, signal handler, interruptible sleep) is
-    pinned beside them.
-    """
-    import time
+    With --lease, several watchers share one queue and one of them works
+    it at a time (soc_copilot/lease.py). Each takes turns between two
+    roles. It starts as a standby, which works nothing and reads the
+    queue's lease, and takes the lease once nobody has it, its holder has
+    released it, or it has gone unrenewed for a full TTL. Then it is the
+    active watcher and works the queue as above, under the lease, until
+    the lease is lost or given up and it stands by again. A stop ends
+    either role: the active watcher drains as above and then releases the
+    lease, so a standby takes over within seconds. Each role has a
+    watchdog of its own, and a standby that cannot take over pages and
+    exits like a watcher whose fetch fails.
 
+    The lease's renewer is the one piece of concurrent work: a thread
+    that belongs to one tenure. It renews the lease even while the loop
+    is blocked on a synchronous read (soc_copilot/httpio.py), and gives
+    the lease up for a standby when the loop stops making progress.
+    Nothing else runs concurrently: the loop awaits each lease request
+    that it hands to a worker thread.
+
+    This shell owns real construction and the startup checks. The loop
+    and its feedback-sync timer are _work_queue, the two roles are
+    _take_turns, and both are driven by tests (tests/test_watch_lease.py).
+    Everything the loop DOES is _watch_once/_work_alert — the seam
+    tests/test_watch.py pins, so the ordering contract above is held by
+    tests rather than by careful reading — everything the watchdog
+    DECIDES and the health actions DO is pinned the same way
+    (tests/test_watchdog.py), and the stop path (drain point, signal
+    handler, interruptible sleep) is pinned beside them.
+    """
     from .config import settings
     from .elastic import ElasticAlertSource
 
@@ -1866,19 +2351,30 @@ async def _run_watch(args: argparse.Namespace) -> None:
             log.error("WEBHOOK_URL is not a usable URL (%s): %r",
                       e, settings.WEBHOOK_URL)
             sys.exit(1)
+    if args.lease:
+        # Before the copilot is built, which can already reach the shared
+        # memory: a setting that breaks a rule fails at once, whether or
+        # not the cluster answers.
+        problem = settings_problem(settings, interval=interval)
+        if problem:
+            log.error("--lease: %s", problem)
+            sys.exit(1)
     copilot = SOCCopilot()
     seen: set[str] = set()
-    watchdog = Watchdog()
     stop = asyncio.Event()
     _install_stop_handler(stop)
+    lease = None
+    if args.lease:
+        # After the stop handler: against a slow cluster the check takes a
+        # while, and a SIGTERM during it drains like any other.
+        lease = await _open_lease(source, copilot.history.writer)
     mode = "agentic" if args.agentic else "phase one"
     feedback = bool(settings.THEHIVE_URL and settings.THEHIVE_API_KEY)
-    last_feedback_sync = float("-inf")
     # When watch runs under nohup/systemd its output is the operator's
     # only heartbeat; the logging handler flushes per record, so nothing
     # here needs flush=True anymore.
     log.info(
-        "Watching %s every %ds (%s mode%s%s%s%s%s%s). Ctrl+C to stop.",
+        "Watching %s every %ds (%s mode%s%s%s%s%s%s%s). Ctrl+C to stop.",
         source.alerts_index, interval, mode,
         ", tiered on" if args.tiered else "",
         ", auto-close on" if args.auto_close else "",
@@ -1887,40 +2383,29 @@ async def _run_watch(args: argparse.Namespace) -> None:
         ", analyst-feedback sync on" if feedback else "",
         f", resume window {settings.RESUME_WINDOW_MINUTES}m"
         if settings.RESUME_WINDOW_MINUTES > 0 else ", resume off",
+        # What an operator compares between watchers: two of one queue
+        # that do not share a lease show up here.
+        f", {lease.describe()}" if lease is not None else "",
     )
-    while True:
-        if _should_sync_feedback(
-            feedback, stop, last_feedback_sync, time.monotonic()
-        ):
-            last_feedback_sync = time.monotonic()
-            try:
-                from .casemgmt import TheHiveClient, sync_dispositions
-
-                changed, _, rejected = await sync_dispositions(
-                    TheHiveClient(), copilot.history
-                )
-                if rejected:
-                    _print_rejected_rulings(rejected)
-                if changed:
-                    log.info("Analyst feedback synced from TheHive:")
-                    known = {
-                        r["alert_id"]
-                        for r in copilot.history.iter_records()
-                    }
-                    _print_rulings(changed, known)
-                    await _annotate_elastic(changed, stop=stop)
-            except Exception as e:
-                log.warning("Feedback sync failed (will retry): %s", e)
-        await _run_watch_cycle(copilot, source, seen, watchdog, args, stop=stop)
-        if not await _sleep_or_stop(stop, interval):
-            # The drain's clean end: in-flight work finished, nothing
-            # started since the signal, exit 0 — a supervisor reads it
-            # as a stop, not a failure to restart.
-            log.info(
-                "Stopped cleanly: drained in-flight work; unstarted "
-                "alerts stay open in Elastic for the next start."
+    if lease is None:
+        await _work_queue(
+            copilot, source, seen, Watchdog(), args, stop, feedback=feedback
+        )
+    else:
+        def work(watchdog: Watchdog) -> Awaitable[None]:
+            return _work_queue(
+                copilot, source, seen, watchdog, args, stop,
+                feedback=feedback, lease=lease,
             )
-            return
+
+        await _take_turns(lease, copilot.history, work, stop, interval)
+    # The drain's clean end: in-flight work finished, nothing started
+    # since the signal, exit 0 — a supervisor reads it as a stop, not a
+    # failure to restart.
+    log.info(
+        "Stopped cleanly: drained in-flight work; unstarted "
+        "alerts stay open in Elastic for the next start."
+    )
 
 
 async def _dispatch(command: str, args: argparse.Namespace) -> None:

@@ -22,6 +22,7 @@ _OTHER_VARS = [
     "THEHIVE_ORGANISATION", "HISTORY_PATH", "MODEL",
     "CORRELATION_WINDOW_HOURS", "RESUME_WINDOW_MINUTES",
     "LOG_FORMAT", "LOG_LEVEL",
+    "ELASTIC_LEASE_INDEX", "LEASE_TTL_SECONDS", "LEASE_STALL_SECONDS",
 ]
 
 
@@ -126,3 +127,20 @@ def test_every_integer_setting_fails_loudly_on_a_typo(clean_env):
         with pytest.raises(RuntimeError, match=f"{name} must be an integer"):
             Settings.from_env()
         clean_env.delenv(name)
+
+
+def test_the_lease_settings_are_env_overridable(clean_env):
+    s = Settings.from_env()
+    assert (s.ELASTIC_LEASE_INDEX, s.LEASE_TTL_SECONDS, s.LEASE_STALL_SECONDS) == ("soc-copilot-leases", 300, 3600)
+    clean_env.setenv("ELASTIC_LEASE_INDEX", "desk-leases")
+    clean_env.setenv("LEASE_TTL_SECONDS", "150")
+    clean_env.setenv("LEASE_STALL_SECONDS", "7200")
+    s = Settings.from_env()
+    assert (s.ELASTIC_LEASE_INDEX, s.LEASE_TTL_SECONDS, s.LEASE_STALL_SECONDS) == ("desk-leases", 150, 7200)
+
+
+@pytest.mark.parametrize("name", ["LEASE_TTL_SECONDS", "LEASE_STALL_SECONDS"])
+def test_a_typo_in_a_lease_setting_names_it(clean_env, name):
+    clean_env.setenv(name, "5m")
+    with pytest.raises(RuntimeError, match=name):
+        Settings.from_env()
