@@ -41,6 +41,16 @@ with a stale verdict:
   STARTED and never COMPLETED. This is the gate that makes "interrupted"
   a fact rather than a guess, and everything below is a sanity check on
   top of it.
+- Only from a record the interrupted attempt itself wrote. The loop
+  stamps one attempt id on its "started" claim and on the record that
+  attempt's investigation writes, and the two must match. A claim
+  records that an attempt began and says nothing about how far it got.
+  When it died before recording, the latest record is an older
+  conclusion (a completed attempt's from before an analyst re-opened
+  the alert, or a one-shot `--from-elastic` run's), and resuming it
+  would deliver a verdict the interrupted attempt never reached. A
+  missing id on either side is no match, so lines from before attempt
+  ids existed get a fresh look.
 - Only an alert this copilot already investigated, matched on alert_id.
 - Only within RESUME_WINDOW_MINUTES of that investigation — a bound on
   how stale a delivered conclusion may be, not (any longer) the thing
@@ -65,7 +75,9 @@ interrupted run wrote it before it died — and appending a second one
 would double-count that investigation's cost and duration in the digest,
 the scorecard, and every eval that reads the store. The log line is the
 resume's only trace, and that is the honest amount: nothing new was
-concluded, so nothing new is recorded.
+concluded, so nothing new is recorded. The progress ledger does get a
+new claim, under the interrupted attempt's own id, so a crash during the
+resume leaves the alert resumable.
 """
 from datetime import datetime, timezone
 from typing import NamedTuple
@@ -80,11 +92,16 @@ class Resumable(NamedTuple):
     `investigated_at` rides along because the caller needs it to ask
     Elastic a precise question — "did THIS run already index its result?"
     — rather than the ambiguous "does this alert have any results doc?".
+
+    `attempt_id` is the interrupted attempt's id. The watch loop claims
+    the alert again under that same id, so a crash during the resume
+    leaves the record resumable instead of costing a model call.
     """
 
     investigation: Investigation
     investigated_at: datetime
     reason: str
+    attempt_id: str
 
 # Long enough to cover a supervised restart with room to spare (systemd
 # waits RestartSec=60; a docker policy restart is immediate; the watchdog
@@ -154,6 +171,20 @@ def find_resumable(
     # since had their say?", so the two gates cost one read.
     rec = store.latest_record(alert.alert_id)
     if rec is None:
+        return None
+    # The record must be the interrupted attempt's own. A "started" says
+    # an attempt began and never finished; it does not say that attempt
+    # got as far as recording. When it died first, the latest record is
+    # an older conclusion: a completed attempt's from before an analyst
+    # re-opened the alert, or a one-shot `--from-elastic` run's. Resuming
+    # either delivers a verdict the interrupted attempt never reached
+    # (both reproduced). The claim and the record carry the same attempt
+    # id exactly when that attempt wrote the record. A missing id on
+    # either side is no match: lines written before attempt ids existed
+    # look identical to the stale cases, and refusing them costs one
+    # investigation per alert that was in flight at the upgrade.
+    attempt_id = progress.get("attempt_id")
+    if not attempt_id or rec.get("attempt_id") != attempt_id:
         return None
     if not store.wrote(rec):
         # "Finish the run THIS loop interrupted" is the whole premise, and
@@ -226,4 +257,4 @@ def find_resumable(
         f"{investigation.verdict}/{investigation.confidence}, but the "
         f"Elastic writes never landed — delivering that conclusion "
         f"instead of paying for it twice"
-    ))
+    ), attempt_id)

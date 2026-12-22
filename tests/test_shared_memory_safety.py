@@ -63,11 +63,13 @@ def _shared_store(tmp_path, es: FakeMemoryIndex, writer="host-a"):
     )
 
 
-def _foreign_record(store, alert, inv, *, writer, now) -> None:
+def _foreign_record(
+    store, alert, inv, *, writer, now, attempt_id=None
+) -> None:
     """A record exactly like one this instance would write, from another
     writer. Written through the ledger so nothing about its SHAPE differs
     — the only difference is whose name is on it."""
-    store.log(INVESTIGATIONS).append({
+    rec = {
         "alert_id": alert.alert_id,
         "timestamp": alert.timestamp.isoformat(),
         "investigated_at": now.isoformat(),
@@ -81,7 +83,10 @@ def _foreign_record(store, alert, inv, *, writer, now) -> None:
         "writer": writer,
         "alert": alert.model_dump(mode="json"),
         "investigation": inv.model_dump(mode="json"),
-    })
+    }
+    if attempt_id is not None:
+        rec["attempt_id"] = attempt_id
+    store.log(INVESTIGATIONS).append(rec)
 
 
 # --- dedup: another instance's verdict is never borrowed --------------------
@@ -167,10 +172,14 @@ def test_resume_refuses_a_record_this_instance_did_not_write(tmp_path):
     es = FakeMemoryIndex()
     store = _shared_store(tmp_path, es)
     alert = _alert("A-1")
-    store.record_watch_progress(alert.alert_id, "d1", "started")
+    # The same attempt id on both lines, so the writer is the ONLY thing
+    # that differs from a resumable pair and the only gate that can say no.
+    store.record_watch_progress(
+        alert.alert_id, "d1", "started", attempt_id="att-1"
+    )
     _foreign_record(
         store, alert, _inv("A-1"), writer="host-b",
-        now=datetime.now(timezone.utc),
+        now=datetime.now(timezone.utc), attempt_id="att-1",
     )
     assert find_resumable(store, alert) is None
 
@@ -179,8 +188,10 @@ def test_resume_still_finishes_this_instances_own_interrupted_run(tmp_path):
     es = FakeMemoryIndex()
     store = _shared_store(tmp_path, es)
     alert = _alert("A-1")
-    store.record_watch_progress(alert.alert_id, "d1", "started")
-    store.record(alert, _inv("A-1"))
+    store.record_watch_progress(
+        alert.alert_id, "d1", "started", attempt_id="att-1"
+    )
+    store.record(alert, _inv("A-1"), attempt_id="att-1")
     resumable = find_resumable(store, alert)
     assert resumable is not None
     assert resumable.investigation.verdict == "false_positive"

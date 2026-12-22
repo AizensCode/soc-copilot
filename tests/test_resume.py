@@ -10,6 +10,7 @@ refusing to resume when we could have costs one model call.
     uv run pytest tests/test_resume.py -v
 """
 import json
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from soc_copilot.history import AlertHistoryStore
@@ -48,14 +49,21 @@ def _store(tmp_path) -> AlertHistoryStore:
     return AlertHistoryStore(tmp_path / "investigations.jsonl")
 
 
-def _interrupted(store: AlertHistoryStore, alert: Alert, inv=None) -> None:
+def _interrupted(
+    store: AlertHistoryStore, alert: Alert, inv=None, attempt_id=None
+) -> None:
     """The exact state a crash leaves: the watch loop claimed the alert
-    ("started"), the investigation was recorded, and nothing marked it
-    completed. Tests must build this rather than just calling record(),
-    because a bare record is what a one-shot `--from-elastic` run leaves
-    and is deliberately NOT resumable."""
-    store.record_watch_progress(alert.alert_id, "d1", "started")
-    store.record(alert, inv or _inv(alert.alert_id))
+    ("started"), the investigation that attempt ran was recorded, and
+    nothing marked it completed. Both lines carry the same attempt id,
+    which is what ties the record to the claim. Tests must build this
+    rather than just calling record(), because a bare record is what a
+    one-shot `--from-elastic` run leaves and is deliberately NOT
+    resumable. Each call is a new attempt unless the test names one."""
+    attempt_id = attempt_id or uuid.uuid4().hex
+    store.record_watch_progress(
+        alert.alert_id, "d1", "started", attempt_id=attempt_id
+    )
+    store.record(alert, inv or _inv(alert.alert_id), attempt_id=attempt_id)
 
 
 def _rewrite_last(store: AlertHistoryStore, **fields) -> None:
@@ -293,6 +301,82 @@ def test_a_completed_alert_is_not_resumable_when_it_comes_back(tmp_path):
 
     store.record_watch_progress("A1", "d1", "completed")
     assert find_resumable(store, alert) is None          # then re-opened
+
+
+def test_a_ledger_and_record_from_before_attempt_ids_are_not_resumed(
+    tmp_path
+):
+    """What an alert in flight at upgrade leaves behind: a "started" and
+    a record written by a version that stamped neither with an attempt
+    id. Nothing ties that record to that claim, and the same two lines
+    are exactly what the stale cases look like on disk (a re-open whose
+    fresh look failed, or a dry run's record under the watcher's claim).
+    Two missing ids are not a match. The cost is one extra investigation
+    per alert that was mid-flight at the upgrade."""
+    store, alert = _store(tmp_path), _alert()
+    store.record_watch_progress(alert.alert_id, "d1", "started")
+    store.record(alert, _inv())
+    assert find_resumable(store, alert) is None
+
+
+def test_a_fresh_attempt_that_recorded_nothing_does_not_resume_an_older_one(
+    tmp_path
+):
+    """The ledger's latest "started" belongs to the attempt that was
+    interrupted, so the record resumed has to be that attempt's own. Here
+    the latest attempt died before recording anything, and the record on
+    disk is a completed attempt's, from before an analyst re-opened the
+    alert. Resuming it would answer the re-open with the stale verdict."""
+    store, alert = _store(tmp_path), _alert()
+    _interrupted(store, alert, attempt_id="att-1")
+    store.record_watch_progress("A1", "d1", "completed", attempt_id="att-1")
+    store.record_watch_progress("A1", "d1", "started", attempt_id="att-2")
+    assert find_resumable(store, alert) is None
+
+
+def test_a_record_written_outside_the_watch_loop_is_never_resumed(tmp_path):
+    """A one-shot `--from-elastic` run records without an attempt id.
+    When the watch loop later claims the alert and dies before its own
+    record, the dry run's record is the latest one, and it is not the
+    claiming attempt's."""
+    store, alert = _store(tmp_path), _alert()
+    store.record(alert, _inv())                              # the dry run
+    store.record_watch_progress("A1", "d1", "started", attempt_id="att-2")
+    assert find_resumable(store, alert) is None
+
+
+def test_an_attempt_id_on_only_one_side_is_not_a_match(tmp_path):
+    """The two half-legacy shapes an upgrade can leave: a claim written
+    before attempt ids existed under a record written after, and the
+    reverse. Neither ties the record to the claim."""
+    store, alert = _store(tmp_path), _alert()
+    store.record_watch_progress("A1", "d1", "started")
+    store.record(alert, _inv(), attempt_id="att-1")
+    assert find_resumable(store, alert) is None
+
+    store.record_watch_progress("A1", "d1", "started", attempt_id="att-2")
+    store.record(alert, _inv())
+    assert find_resumable(store, alert) is None
+
+
+def test_a_resume_that_claims_again_with_the_same_attempt_stays_resumable(
+    tmp_path
+):
+    """A resume claims the alert with the interrupted attempt's own id,
+    so a crash DURING the resume leaves a ledger whose latest "started"
+    still names the attempt that wrote the record. That has to stay
+    resumable, or a second crash would cost the model call the first
+    resume saved. The id comes back on the result so the watch loop can
+    write that claim. Pinned here because an ordering rule ("the record
+    must be newer than the latest claim") would look equivalent and
+    break exactly this."""
+    store, alert = _store(tmp_path), _alert()
+    _interrupted(store, alert, attempt_id="att-1")
+    store.record_watch_progress("A1", "d1", "started", attempt_id="att-1")
+
+    found = find_resumable(store, alert)
+    assert found is not None
+    assert found.attempt_id == "att-1"
 
 
 def test_a_re_interrupted_alert_is_resumable_again(tmp_path):
