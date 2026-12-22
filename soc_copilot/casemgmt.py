@@ -306,6 +306,16 @@ class TheHiveClient:
             headers["X-Organisation"] = self.organisation
         return headers
 
+    def _unbuildable(self, what: str) -> RuntimeError:
+        """The error for a request httpx or Python refused to build. httpx and
+        h11 quote the header they refuse, key and all, so the caller raises it
+        `from None` and nothing of theirs is kept."""
+        why = httpio.first_unsendable(
+            ("THEHIVE_API_KEY", self.api_key),
+            ("THEHIVE_ORGANISATION", self.organisation),
+        ) or httpio.URL_FALLBACK.format(url_setting="THEHIVE_URL")
+        return RuntimeError(f"TheHive request ({what}) could not be built: {why}")
+
     async def create_alert(
         self, alert: Alert, investigation: Investigation
     ) -> str:
@@ -326,12 +336,15 @@ class TheHiveClient:
                 json=payload,
                 headers=self._headers,
             )
-            data = resp.json()
         except httpx.HTTPStatusError as e:
             raise RuntimeError(
                 f"TheHive returned HTTP {e.response.status_code} creating an "
                 f"alert for {alert.alert_id}: {e.response.text[:200]}"
             ) from e
+        except (httpx.LocalProtocolError, UnicodeError):
+            raise self._unbuildable(
+                f"creating an alert for {alert.alert_id}"
+            ) from None
         except httpx.HTTPError as e:
             # A refused/timed-out connection is the shape a real TheHive
             # outage takes, and it is exactly the case `--case` promises to
@@ -344,6 +357,7 @@ class TheHiveClient:
                 f"TheHive was unreachable creating an alert for "
                 f"{alert.alert_id}: {e}"
             ) from e
+        data = resp.json()
         return str(data.get("_id") or data.get("id") or "")
 
     async def _query(self, name: str, body: dict) -> list | dict:
@@ -357,16 +371,18 @@ class TheHiveClient:
                 json=body,
                 headers=self._headers,
             )
-            return resp.json()
         except httpx.HTTPStatusError as e:
             raise RuntimeError(
                 f"TheHive returned HTTP {e.response.status_code} for query "
                 f"'{name}': {e.response.text[:200]}"
             ) from e
+        except (httpx.LocalProtocolError, UnicodeError):
+            raise self._unbuildable(f"for query '{name}'") from None
         except httpx.HTTPError as e:
             raise RuntimeError(
                 f"TheHive was unreachable for query '{name}': {e}"
             ) from e
+        return resp.json()
 
     async def _get_case(self, case_id: str) -> dict:
         try:
@@ -383,6 +399,8 @@ class TheHiveClient:
                 f"TheHive returned HTTP {e.response.status_code} fetching "
                 f"case {case_id}: {e.response.text[:200]}"
             ) from e
+        except (httpx.LocalProtocolError, UnicodeError):
+            raise self._unbuildable(f"fetching case {case_id}") from None
         except httpx.HTTPError as e:
             raise RuntimeError(
                 f"TheHive was unreachable fetching case {case_id}: {e}"

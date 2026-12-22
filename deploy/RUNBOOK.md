@@ -507,6 +507,12 @@ the journal — terminals, pipes, and Docker never see it. `docker logs`
 has no priority filter at all: there, use `LOG_FORMAT=json` and filter
 with `jq 'select(.level != "INFO")'`.
 
+A line saying that a key or setting "starts or ends with a space, tab or
+line break", "has a character outside ASCII" or "has a control character
+in it" names a value that no HTTP header can carry. Nothing was sent, and
+the copilot does not print the value. Remove the character (most often a
+newline at the end of a key copied from a file) and restart.
+
 **The history files are the copilot's memory.** Losing them loses
 prior-sighting context, dedup anchors, the scorecard's evidence, and
 the provenance ledger that lets analyst rulings be trusted. Back up

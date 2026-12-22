@@ -172,12 +172,22 @@ class ElasticAlertSource:
                 json=body,
                 headers=self._headers,
             )
-            return resp.json()
         except httpx.HTTPStatusError as e:
             raise RuntimeError(
                 f"Elastic returned HTTP {e.response.status_code} for {path}: "
                 f"{e.response.text[:200]}"
             ) from e
+        except (httpx.LocalProtocolError, UnicodeError):
+            # Building or sending the request, not reading the answer. httpx
+            # and h11 quote the header they refuse, key and all, so nothing
+            # of the error goes into the message or the chain.
+            why = httpio.unsendable("ELASTIC_API_KEY", self.api_key) or (
+                httpio.URL_FALLBACK.format(url_setting="ELASTIC_URL")
+            )
+            raise RuntimeError(
+                f"Elastic request to {path} could not be built: {why}"
+            ) from None
+        return resp.json()
 
     async def fetch_alert_hits(
         self, limit: int = 3, status: str = "open"

@@ -20,6 +20,7 @@ from typing import Any
 
 from anthropic import AsyncAnthropic
 
+from . import httpio
 from .config import settings
 
 # The longest wait before one retry.
@@ -44,4 +45,10 @@ def make_client() -> CappedRetryAnthropic:
     The key is read at call time, so importing the package needs no .env,
     which the free suite and CI depend on.
     """
+    # httpx refuses a key with a newline or a space at its end, or a letter
+    # outside ASCII, and its error quotes the key, which the traceback of the
+    # failed call would print.
+    unusable = httpio.unsendable("ANTHROPIC_API_KEY", settings.ANTHROPIC_KEY)
+    if unusable is not None:
+        raise RuntimeError(unusable)
     return CappedRetryAnthropic(api_key=settings.ANTHROPIC_KEY)

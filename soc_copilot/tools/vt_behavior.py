@@ -18,6 +18,7 @@ import re
 
 import httpx
 
+from .. import httpio
 from ..config import settings
 from ..sandbox import summarize_behavior
 from .base import Tool, ToolResult
@@ -114,6 +115,15 @@ class VTBehaviorTool(Tool):
                 success=False,
                 data={},
                 error=f"HTTP {e.response.status_code}: {e.response.text[:200]}",
+            )
+        except (httpx.LocalProtocolError, UnicodeError) as e:
+            # httpx and h11 quote the header they refuse, key and all, and
+            # this text goes on to the model and into every record.
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                data={},
+                error=httpio.tool_refusal(e, "VIRUSTOTAL_API_KEY", settings.VIRUSTOTAL_KEY),
             )
         except Exception as e:
             return ToolResult(

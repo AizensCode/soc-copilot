@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable
 
 import httpx
 
-from .. import config
+from .. import config, httpio
 from ..assets import ASSET_CONTEXT_PATH, load_inventory
 from ..sandbox import submission_policy, summarize_scan
 from .base import Tool, ToolResult
@@ -111,6 +111,15 @@ class URLScanSubmitTool(Tool):
                 success=False,
                 data={},
                 error=f"HTTP {e.response.status_code}: {e.response.text[:200]}",
+            )
+        except (httpx.LocalProtocolError, UnicodeError) as e:
+            # httpx and h11 quote the header they refuse, key and all, and
+            # this text goes on to the model and into every record.
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                data={},
+                error=httpio.tool_refusal(e, "URLSCAN_API_KEY", config.settings.URLSCAN_KEY),
             )
         except Exception as e:
             return ToolResult(tool_name=self.name, success=False, data={}, error=str(e))

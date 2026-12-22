@@ -390,6 +390,14 @@ class KibanaRuleSource:
                 f"Kibana returned HTTP {e.response.status_code} for {path}: "
                 f"{e.response.text[:200]}"
             ) from e
+        except (httpx.LocalProtocolError, UnicodeError):
+            # httpx and h11 quote the header they refuse, key and all.
+            why = httpio.unsendable("ELASTIC_API_KEY", self.api_key) or (
+                httpio.URL_FALLBACK.format(url_setting="KIBANA_URL")
+            )
+            raise RuntimeError(
+                f"Kibana request to {path} could not be built: {why}"
+            ) from None
         except httpx.HTTPError as e:
             raise RuntimeError(f"Kibana unreachable ({path}): {e}") from e
 
