@@ -77,7 +77,7 @@ async def test_a_webhook_url_with_a_stray_newline_is_refused_without_its_value(
     ],
     ids=["tab-in-path", "non-numeric-port", "bad-ipv6-host", "too-long"],
 )
-async def test_a_newline_tab_port_ipv6_and_length_refusal_keep_the_token_out(
+async def test_a_tab_port_ipv6_and_length_refusal_keep_the_token_out(
     monkeypatch, caplog, url
 ):
     caplog.set_level(logging.DEBUG)
@@ -161,23 +161,6 @@ async def test_the_percent_encoding_hint_shows_only_for_a_value_with_an_at_sign(
     assert "percent-encode" not in caplog.text
 
 
-async def test_a_reason_httpx_adds_later_is_replaced_by_a_fixed_phrase(
-    monkeypatch, caplog
-):
-    import httpx
-
-    def _refuse(value):
-        raise httpx.InvalidURL(f"A reason from the future: {value!r}")
-
-    monkeypatch.setattr(httpx, "URL", _refuse)
-    caplog.set_level(logging.DEBUG)
-    with pytest.raises(SystemExit):
-        await _drive(monkeypatch, f"https://hooks.example.invalid/{M}SECRET")
-    assert "future" not in caplog.text
-    assert M not in caplog.text
-    assert "not shown" in caplog.text
-
-
 FIXED_PHRASE = "httpx refused it for a reason that is not shown"
 
 
@@ -226,6 +209,24 @@ async def test_the_too_long_message_shows_whole_through_the_check(
     assert "(URL too long)" in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("url", "message"),
+    [
+        (f"////{M}PATH", "Relative URLs cannot have a path starting with '//'"),
+        (f"::{M}PATH", "Relative URLs cannot have a path starting with ':'"),
+    ],
+    ids=["double-slash", "colon"],
+)
+async def test_a_relative_url_message_shows_whole_through_the_check(
+    monkeypatch, caplog, url, message
+):
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(SystemExit) as exc:
+        await _drive(monkeypatch, url)
+    assert f"({message})" in caplog.text
+    assert M not in caplog.text + repr(exc.value)
+
+
 async def test_the_hint_shows_only_for_a_host_or_port_reason(
     monkeypatch, caplog
 ):
@@ -249,6 +250,8 @@ async def test_an_unknown_reason_gets_the_fixed_phrase_itself(
     with pytest.raises(SystemExit):
         await _drive(monkeypatch, f"https://hooks.example.invalid/{M}SECRET")
     assert f"({FIXED_PHRASE})" in caplog.text
+    assert "future" not in caplog.text
+    assert M not in caplog.text
 
 
 async def test_the_exit_carries_no_chain_that_quotes_the_value(monkeypatch):
