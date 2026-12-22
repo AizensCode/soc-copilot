@@ -90,6 +90,7 @@ import functools
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import uuid
@@ -2243,6 +2244,56 @@ async def _take_turns(
         await lease.end_tenure("error")
 
 
+# httpx reasons that quote a host or a port taken from the URL. A user name
+# or password holding a raw '/', '?' or '#' ends the authority early, so the
+# quoted "host" or "port" is then part of the secret.
+_QUOTING_REASONS = (
+    "Invalid IPv4 address", "Invalid IPv6 address",
+    "Invalid IDNA hostname", "Invalid port",
+)
+# Reasons that quote nothing from the value. Each passes whole only on
+# equality or a full match, so a later httpx that appends a quoted value to
+# one of them falls through to the fixed phrase instead of printing it.
+_FIXED_REASONS = frozenset({
+    "URL too long",
+    "For absolute URLs, path must be empty or begin with '/'",
+    "Relative URLs cannot have a path starting with '//'",
+    "Relative URLs cannot have a path starting with ':'",
+})
+_FIXED_COMPONENT = re.compile(
+    r"URL component '[A-Za-z_]+' too long|Invalid URL component '[A-Za-z_]+'"
+)
+# One control character and where it sits: the two shapes of httpx 0.29.0.
+_CONTROL_CHARACTER = re.compile(
+    r"Invalid non-printable ASCII character in URL(?: [A-Za-z_]+ component)?,"
+    r" '(?:\\t|\\n|\\r|\\x[0-9a-f]{2})' at position [0-9]+\."
+)
+
+
+def _webhook_url_reason(e: Exception, value: str) -> tuple[str, str]:
+    """The reason to log for a refused WEBHOOK_URL, and an optional hint.
+
+    The value is a secret, and some httpx reasons quote part of it, so only
+    reasons known to quote nothing pass whole; anything else, such as a
+    reason a later httpx adds, gets a fixed phrase because nothing proves
+    it safe.
+    """
+    text = str(e)
+    for name in _QUOTING_REASONS:
+        if text.startswith(name):
+            hint = ""
+            if "@" in value:
+                hint = (" If it holds a user name and password, "
+                        "percent-encode any '/', '?' or '#' in them.")
+            return name, hint
+    if _CONTROL_CHARACTER.fullmatch(text):
+        # Without httpx's own full stop: the line adds one after the bracket.
+        return text[:-1], ""
+    if text in _FIXED_REASONS or _FIXED_COMPONENT.fullmatch(text):
+        return text, ""
+    return "httpx refused it for a reason that is not shown", ""
+
+
 async def _run_watch(args: argparse.Namespace) -> None:
     """Continuous mode: the copilot works the open-alert queue by itself.
 
@@ -2343,13 +2394,22 @@ async def _run_watch(args: argparse.Namespace) -> None:
         # malformed value must fail HERE, not at 03:00 when the first page
         # fires and httpx.InvalidURL is all the operator gets (review
         # catch: startup previously checked truthiness only).
+        # The value is never printed: a webhook URL holds its own secret,
+        # and a stray character at its end once put all of it in the journal.
         import httpx
 
+        reason = None
         try:
             httpx.URL(settings.WEBHOOK_URL)
         except httpx.InvalidURL as e:
-            log.error("WEBHOOK_URL is not a usable URL (%s): %r",
-                      e, settings.WEBHOOK_URL)
+            reason = _webhook_url_reason(e, settings.WEBHOOK_URL)
+        if reason:
+            # Outside the except block, so the SystemExit has no
+            # __context__ holding the InvalidURL, which quotes the value.
+            log.error(
+                "WEBHOOK_URL is not a usable URL (%s). Its value is not "
+                "shown, because a webhook URL holds its own secret.%s",
+                *reason)
             sys.exit(1)
     if args.lease:
         # Before the copilot is built, which can already reach the shared
