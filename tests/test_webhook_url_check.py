@@ -77,7 +77,7 @@ async def test_a_webhook_url_with_a_stray_newline_is_refused_without_its_value(
     ],
     ids=["tab-in-path", "non-numeric-port", "bad-ipv6-host", "too-long"],
 )
-async def test_every_invalid_url_reason_keeps_the_token_out(
+async def test_a_newline_tab_port_ipv6_and_length_refusal_keep_the_token_out(
     monkeypatch, caplog, url
 ):
     caplog.set_level(logging.DEBUG)
@@ -176,3 +176,114 @@ async def test_a_reason_httpx_adds_later_is_replaced_by_a_fixed_phrase(
     assert "future" not in caplog.text
     assert M not in caplog.text
     assert "not shown" in caplog.text
+
+
+FIXED_PHRASE = "httpx refused it for a reason that is not shown"
+
+
+@pytest.mark.parametrize(
+    ("url", "name"),
+    [
+        ("https://1.2.3.999/x", "Invalid IPv4 address"),
+        ("https://[::zz]/x", "Invalid IPv6 address"),
+        ("https://hooks.example.invalid\u00a0/x", "Invalid IDNA hostname"),
+    ],
+    ids=["ipv4", "ipv6", "idna"],
+)
+async def test_a_host_refusal_shows_the_reasons_name_not_the_fixed_phrase(
+    monkeypatch, caplog, url, name
+):
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(SystemExit):
+        await _drive(monkeypatch, url)
+    assert f"({name})" in caplog.text
+    assert FIXED_PHRASE not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "URL too long",
+        "For absolute URLs, path must be empty or begin with '/'",
+        "Relative URLs cannot have a path starting with '//'",
+        "Relative URLs cannot have a path starting with ':'",
+    ],
+)
+def test_the_constant_httpx_messages_show_whole(text):
+    import httpx
+
+    assert main_mod._webhook_url_reason(httpx.InvalidURL(text), "x") == (
+        text, ""
+    )
+
+
+async def test_the_too_long_message_shows_whole_through_the_check(
+    monkeypatch, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(SystemExit):
+        await _drive(monkeypatch, "https://hooks.example.invalid/" + "a" * 70000)
+    assert "(URL too long)" in caplog.text
+
+
+async def test_the_hint_shows_only_for_a_host_or_port_reason(
+    monkeypatch, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(SystemExit):
+        await _drive(monkeypatch, "https://u:p@hooks.example.invalid/x\n")
+    assert "at position" in caplog.text
+    assert "percent-encode" not in caplog.text
+
+
+async def test_an_unknown_reason_gets_the_fixed_phrase_itself(
+    monkeypatch, caplog
+):
+    import httpx
+
+    def _refuse(value):
+        raise httpx.InvalidURL(f"A reason from the future: {value!r}")
+
+    monkeypatch.setattr(httpx, "URL", _refuse)
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(SystemExit):
+        await _drive(monkeypatch, f"https://hooks.example.invalid/{M}SECRET")
+    assert f"({FIXED_PHRASE})" in caplog.text
+
+
+async def test_the_exit_carries_no_chain_that_quotes_the_value(monkeypatch):
+    with pytest.raises(SystemExit) as exc:
+        await _drive(monkeypatch, SECRET_SHAPES["password-with-slash"][0])
+    assert exc.value.__context__ is None
+    assert exc.value.__cause__ is None
+
+
+async def test_the_control_character_line_has_no_double_period(
+    monkeypatch, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(SystemExit):
+        await _drive(monkeypatch, "https://hooks.example.invalid/x\n")
+    assert ".)" not in caplog.text
+    assert "at position 31)." in caplog.text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "URL too long: 'MADEUPKEY'",
+        "For absolute URLs, path must be empty or begin with '/': 'MADEUPKEY'",
+        "Relative URLs cannot have a path starting with '//': 'MADEUPKEY'",
+        "Relative URLs cannot have a path starting with ':': 'MADEUPKEY'",
+        "Invalid non-printable ASCII character in URL, '\\n' at position 3."
+        " 'MADEUPKEY'",
+        "Invalid non-printable ASCII character in URL, 'MADEUPKEY' at "
+        "position 3.",
+    ],
+)
+def test_a_known_message_with_a_value_appended_gets_the_fixed_phrase(text):
+    import httpx
+
+    reason, hint = main_mod._webhook_url_reason(httpx.InvalidURL(text), "x")
+    assert reason == FIXED_PHRASE
+    assert hint == ""
