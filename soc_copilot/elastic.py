@@ -159,6 +159,9 @@ class ElasticAlertSource:
         # returned say anything about now); the written map accumulates.
         self._fetched_versions: dict[str, int] = {}
         self._written_versions: dict[str, int] = {}
+        # The status each side saw, beside the versions (see reopened()).
+        self._fetched_statuses: dict[str, object] = {}
+        self._written_statuses: dict[str, str] = {}
 
     @property
     def _headers(self) -> dict:
@@ -221,6 +224,12 @@ class ElasticAlertSource:
             if isinstance(h.get("_version"), int)
             and not isinstance(h["_version"], bool)
         }
+        self._fetched_statuses = {
+            h.get("_id", ""): _get(
+                h.get("_source") or {}, "kibana.alert.workflow_status"
+            )
+            for h in hits
+        }
         return [(h.get("_id", ""), normalize_hit(h)) for h in hits]
 
     def reopened(self, doc_id: str) -> bool:
@@ -231,10 +240,21 @@ class ElasticAlertSource:
         version for the doc and the fetched one is newer. A source that
         never wrote to it, or an answer without versions, cannot tell, and
         the caller keeps its own rule then.
+
+        A newer version alone is not enough: an assign, a tag or a rule
+        update by someone else raises it too, with the status untouched.
+        And on a document that keeps the status as a flat dotted key, our
+        nested merge leaves that key at "open", so the alert still matches
+        the open query after our write. So the status the fetch reads
+        (nested first, as normalize_hit does) must also differ from the one
+        this source wrote; otherwise the alert would be worked again after
+        every foreign write.
         """
         fetched = self._fetched_versions.get(doc_id)
         written = self._written_versions.get(doc_id)
-        return fetched is not None and written is not None and fetched > written
+        if fetched is None or written is None or fetched <= written:
+            return False
+        return self._fetched_statuses.get(doc_id) != self._written_statuses.get(doc_id)
 
     async def fetch_alerts(
         self, limit: int = 3, status: str = "open"
@@ -264,6 +284,7 @@ class ElasticAlertSource:
         version = data.get("_version") if isinstance(data, dict) else None
         if isinstance(version, int) and not isinstance(version, bool):
             self._written_versions[doc_id] = version
+            self._written_statuses[doc_id] = status
 
     async def acknowledge_alert(self, doc_id: str) -> None:
         """Mark an alert as acknowledged so it leaves the 'open' queue."""

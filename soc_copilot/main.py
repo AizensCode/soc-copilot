@@ -1361,13 +1361,20 @@ async def _work_alert(
             # process never computed is the one line an operator must be
             # able to find when reconstructing what a crash cost them.
             log.warning("[resume: %s]", found.reason)
+    # Read before the claim below, which overwrites it: a latest phase of
+    # "completed" means this alert is open again after a finished run, an
+    # analyst's re-open. It gets a fresh look, never a borrowed verdict:
+    # the borrowed one was the very conclusion the analyst just overruled.
+    # The ledger is on disk, so a restarted watcher sees it too.
+    prior = copilot.history.watch_progress(alert.alert_id)
+    reopened_after_completion = bool(prior) and prior.get("phase") == "completed"
     # Step 0 of the ordering contract: claim the alert BEFORE spending
     # anything on it, so a crash from here to step 4 is legible as an
     # interruption rather than inferred from circumstance.
     copilot.history.record_watch_progress(
         alert.alert_id, doc_id, "started", attempt_id=attempt_id
     )
-    if investigation is None and dedup_window:
+    if investigation is None and dedup_window and not reopened_after_completion:
         from .dedup import try_suppress
 
         result = try_suppress(copilot.history, alert, dedup_window)

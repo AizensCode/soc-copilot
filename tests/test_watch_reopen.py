@@ -20,7 +20,7 @@ import pytest
 
 from soc_copilot.elastic import ElasticAlertSource
 from soc_copilot.main import _watch_once
-from tests.test_elastic import NESTED_HIT
+from tests.test_elastic import DOTTED_HIT, NESTED_HIT
 from tests.test_watch import (
     _alert,
     _closing_inv,
@@ -58,14 +58,39 @@ class _FakeIndex:
     def add(self, doc_id: str, version: int = 1) -> None:
         self.docs[doc_id] = {"_source": _source_doc(doc_id), "_version": version}
 
+    def add_dotted(self, doc_id: str, version: int = 1) -> None:
+        """A document that keeps its status as a top-level dotted key."""
+        src = copy.deepcopy(DOTTED_HIT["_source"])
+        src["kibana.alert.uuid"] = doc_id
+        src["kibana.alert.workflow_status"] = "open"
+        self.docs[doc_id] = {"_source": src, "_version": version}
+
+    def foreign_write(self, doc_id: str) -> None:
+        """Someone else writes the doc (an assign, a tag): a new version,
+        the status untouched."""
+        self.docs[doc_id]["_version"] += 1
+
+    @staticmethod
+    def _statuses(doc: dict) -> set:
+        """Every status the doc stores, in either shape: a term query on
+        the dotted field name matches a value stored either way."""
+        src = doc["_source"]
+        found = {src.get("kibana.alert.workflow_status")}
+        found.add(src.get("kibana", {}).get("alert", {}).get("workflow_status"))
+        found.discard(None)
+        return found
+
     @staticmethod
     def _status(doc: dict) -> str:
+        """The nested status, which is the one the update writes."""
         return doc["_source"]["kibana"]["alert"]["workflow_status"]
 
     def reopen(self, doc_id: str) -> None:
         """What Kibana's status change does: status open, one more version."""
         doc = self.docs[doc_id]
-        doc["_source"]["kibana"]["alert"]["workflow_status"] = "open"
+        doc["_source"].setdefault("kibana", {}).setdefault("alert", {})[
+            "workflow_status"
+        ] = "open"
         doc["_version"] += 1
 
     def serve_stale_once(self, doc_id: str, source_doc: dict, version: int) -> None:
@@ -91,7 +116,7 @@ class _FakeIndex:
             for doc_id, doc in self.docs.items():
                 if doc_id in self.stale:
                     hits.append(self._hit(doc_id, self.stale.pop(doc_id)))
-                elif self._status(doc) == want:
+                elif want in self._statuses(doc):
                     hits.append(self._hit(doc_id, doc))
             if not self.answer_version:
                 for h in hits:
@@ -101,7 +126,11 @@ class _FakeIndex:
             doc_id = path.rsplit("/", 1)[1]
             doc = self.docs[doc_id]
             status = body["doc"]["kibana"]["alert"]["workflow_status"]
-            doc["_source"]["kibana"]["alert"]["workflow_status"] = status
+            # A partial update merges the nested object; it does not touch
+            # a top-level dotted key of the same name.
+            doc["_source"].setdefault("kibana", {}).setdefault("alert", {})[
+                "workflow_status"
+            ] = status
             doc["_version"] += 1
             answer = {"_id": doc_id, "result": "updated"}
             if self.answer_version:
@@ -231,3 +260,109 @@ async def test_the_reopen_is_logged(tmp_path, caplog):
         "A1 was re-opened in Elastic after this watcher completed it, "
         "so it is investigated again."
     ]
+
+
+async def test_a_second_rework_refreshes_the_written_version(tmp_path):
+    # The watcher's own write after a rework must replace the version it
+    # remembers. If it kept the first one, a stale copy served after the
+    # rework would look newer than that write and be worked a third time.
+    index, source, copilot = _setup(tmp_path)
+    seen: set[str] = set()
+
+    await _watch_once(copilot, source, seen, **KW)
+    index.reopen("A1")
+    open_copy = index.snapshot("A1")
+    await _watch_once(copilot, source, seen, **KW)
+    assert copilot.investigated == ["A1", "A1"]
+
+    index.serve_stale_once("A1", open_copy["_source"], open_copy["_version"])
+    await _watch_once(copilot, source, seen, **KW)
+
+    assert copilot.investigated == ["A1", "A1"]
+
+
+async def test_a_foreign_write_to_a_dotted_status_doc_is_not_a_reopen(tmp_path):
+    # Our nested merge leaves the dotted "open" in place, so the alert still
+    # matches the open query after we acknowledge it; a later assign or tag
+    # raises the version and must not send it round again.
+    index = _FakeIndex()
+    index.add_dotted("A1")
+    copilot = _FakeCopilot(tmp_path, {"A1": _closing_inv("A1")})
+    source = _real_source(index)
+    seen: set[str] = set()
+
+    await _watch_once(copilot, source, seen, **KW)
+    assert copilot.investigated == ["A1"]
+
+    index.foreign_write("A1")
+    await _watch_once(copilot, source, seen, **KW)
+
+    assert copilot.investigated == ["A1"]
+    assert source.reopened("A1") is False
+
+
+async def test_a_nested_status_doc_with_a_foreign_write_then_reopen_is_worked(tmp_path):
+    index, source, copilot = _setup(tmp_path)
+    seen: set[str] = set()
+
+    await _watch_once(copilot, source, seen, **KW)
+    index.foreign_write("A1")
+    index.reopen("A1")
+    await _watch_once(copilot, source, seen, **KW)
+
+    assert copilot.investigated == ["A1", "A1"]
+
+
+# --- dedup: a re-opened borrowed alert gets a fresh look -------------------
+
+DEDUP = dict(KW, dedup_window=24)
+
+
+def _dedup_setup(tmp_path):
+    index = _FakeIndex()
+    index.add("A0")
+    copilot = _FakeCopilot(
+        tmp_path, {"A0": _closing_inv("A0"), "A1": _closing_inv("A1")}
+    )
+    return index, copilot
+
+
+async def _borrow_a1(index, copilot):
+    """A0 is worked for real, then A1 (same fingerprint) borrows its verdict."""
+    source = _real_source(index)
+    seen: set[str] = set()
+    await _watch_once(copilot, source, seen, **DEDUP)
+    index.add("A1")
+    await _watch_once(copilot, source, seen, **DEDUP)
+    return source, seen
+
+
+async def test_an_alert_with_no_completed_run_still_borrows(tmp_path):
+    index, copilot = _dedup_setup(tmp_path)
+    await _borrow_a1(index, copilot)
+
+    assert copilot.investigated == ["A0"]
+    assert _FakeIndex._status(index.docs["A1"]) == "acknowledged"
+
+
+async def test_a_reopened_borrowed_alert_gets_its_own_look(tmp_path):
+    index, copilot = _dedup_setup(tmp_path)
+    source, seen = await _borrow_a1(index, copilot)
+    assert copilot.investigated == ["A0"]
+
+    index.reopen("A1")
+    await _watch_once(copilot, source, seen, **DEDUP)
+
+    assert copilot.investigated == ["A0", "A1"]
+
+
+async def test_a_borrowed_alert_reopened_across_a_restart_gets_its_own_look(tmp_path):
+    index, copilot = _dedup_setup(tmp_path)
+    await _borrow_a1(index, copilot)
+    assert copilot.investigated == ["A0"]
+
+    index.reopen("A1")
+    # A new process: fresh source state and seen set, the same history store.
+    await _watch_once(copilot, _real_source(index), set(), **DEDUP)
+
+    assert copilot.investigated == ["A0", "A1"]
