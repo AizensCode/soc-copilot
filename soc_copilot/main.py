@@ -90,6 +90,7 @@ import functools
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import uuid
@@ -2243,6 +2244,48 @@ async def _take_turns(
         await lease.end_tenure("error")
 
 
+# httpx reasons that quote a host or a port taken from the URL. A user name
+# or password holding a raw '/', '?' or '#' ends the authority early, so the
+# quoted "host" or "port" is then part of the secret.
+_QUOTING_REASONS = (
+    "Invalid IPv4 address", "Invalid IPv6 address",
+    "Invalid IDNA hostname", "Invalid port",
+)
+# Reasons that quote nothing from the value but fixed text, a component name
+# or one control character and where it sits.
+_FIXED_REASONS = (
+    "Invalid non-printable ASCII character in URL",
+    "URL too long",
+    "For absolute URLs, path must be empty or begin with '/'",
+    "Relative URLs cannot have a path starting with '//'",
+    "Relative URLs cannot have a path starting with ':'",
+)
+_FIXED_COMPONENT = re.compile(
+    r"URL component '[A-Za-z_]+' too long|Invalid URL component '[A-Za-z_]+'"
+)
+
+
+def _webhook_url_reason(e: Exception, value: str) -> tuple[str, str]:
+    """The reason to log for a refused WEBHOOK_URL, and an optional hint.
+
+    The value is a secret, and some httpx reasons quote part of it, so only
+    reasons known to quote nothing pass whole; anything else, such as a
+    reason a later httpx adds, gets a fixed phrase because nothing proves
+    it safe.
+    """
+    text = str(e)
+    for name in _QUOTING_REASONS:
+        if text.startswith(name):
+            hint = ""
+            if "@" in value:
+                hint = (" If it holds a user name and password, "
+                        "percent-encode any '/', '?' or '#' in them.")
+            return name, hint
+    if text.startswith(_FIXED_REASONS) or _FIXED_COMPONENT.fullmatch(text):
+        return text, ""
+    return "httpx refused it for a reason that is not shown", ""
+
+
 async def _run_watch(args: argparse.Namespace) -> None:
     """Continuous mode: the copilot works the open-alert queue by itself.
 
@@ -2352,7 +2395,8 @@ async def _run_watch(args: argparse.Namespace) -> None:
         except httpx.InvalidURL as e:
             log.error(
                 "WEBHOOK_URL is not a usable URL (%s). Its value is not "
-                "shown, because a webhook URL holds its own secret.", e)
+                "shown, because a webhook URL holds its own secret.%s",
+                *_webhook_url_reason(e, settings.WEBHOOK_URL))
             sys.exit(1)
     if args.lease:
         # Before the copilot is built, which can already reach the shared
