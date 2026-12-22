@@ -747,6 +747,13 @@ async def _run_sync_feedback() -> None:
     except RuntimeError as e:
         log.error("%s", e)
         sys.exit(1)
+    except Exception as e:
+        # Escaping, it would end the run in a traceback, which prints its
+        # text and its chain: InvalidURL quotes part of THEHIVE_URL, and an
+        # error raised while reading a 404 is chained to the HTTPStatusError,
+        # whose text holds the whole URL. So only the class is named.
+        log.error("Feedback sync failed: %s", type(e).__name__)
+        sys.exit(1)
     if rejected:
         _print_rejected_rulings(rejected)
     if total == 0:
@@ -808,17 +815,18 @@ async def _maybe_open_case(
         # alert's later ruling reporting as no-local-record, not a crash.
         try:
             store.record_created_alert(alert.alert_id, case_id)
-        except (OSError, RuntimeError) as e:
-            # A local ledger fails with OSError, and a shared one
-            # (HISTORY_BACKEND=elastic) with our own RuntimeError.
+        except OSError as e:
+            # The ledger is a local file in every mode, and an OSError is
+            # the failure a local file has.
             log.warning(
                 "Opened alert %s but failed to record its provenance (%s); "
                 "a later ruling on %s may not sync.",
                 case_id, e, alert.alert_id,
             )
         except Exception as e:
-            # Building the shared ledger's client can raise other classes,
-            # whose text may quote a URL, so only the class is named.
+            # Anything else is unexpected from a local file, and the text
+            # of an error we do not expect is not known to be safe to show,
+            # so only the class is named.
             log.warning(
                 "Opened alert %s but failed to record its provenance (%s); "
                 "a later ruling on %s may not sync.",
@@ -2120,8 +2128,16 @@ async def _work_queue(
                     }
                     _print_rulings(changed, known)
                     await _annotate_elastic(changed, stop=stop)
-            except Exception as e:
+            except RuntimeError as e:
                 log.warning("Feedback sync failed (will retry): %s", e)
+            except Exception as e:
+                # This line comes back at every sync. Only the class is
+                # named: the text of an error that is not our own may quote
+                # THEHIVE_URL, as InvalidURL does with the head of a password
+                # that holds a raw "/".
+                log.warning(
+                    "Feedback sync failed (will retry): %s", type(e).__name__
+                )
             if lease is not None:
                 lease.stamp()
         await _run_watch_cycle(

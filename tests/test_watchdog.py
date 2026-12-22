@@ -7,6 +7,7 @@ if it persists, a non-zero exit a supervisor can act on.
 
     uv run pytest tests/test_watchdog.py -v
 """
+import asyncio
 import logging
 
 import pytest
@@ -365,6 +366,20 @@ async def test_a_runtimeerror_health_page_failure_keeps_its_line(
         "HEALTH: could not page webhook (Webhook returned HTTP 500: "
         f"upstream boom) \u2014 {_SICK}",
     )]
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, asyncio.CancelledError])
+async def test_a_health_page_stopped_by_ctrl_c_or_a_cancel_is_not_swallowed(
+    monkeypatch, error
+):
+    _configure_webhook(monkeypatch)
+
+    async def stopped(self, payload):
+        raise error()
+
+    monkeypatch.setattr(_CapturingWebhook, "post", stopped)
+    with pytest.raises(error):
+        await _page_watch_health(_SICK)
 
 
 # --- the report the cycle actually files -------------------------------------

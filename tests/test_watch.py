@@ -499,13 +499,19 @@ async def _port_out_of_range(method, url, **kwargs):
     )
 
 
+async def _json_list_200(method, url, **kwargs):
+    """A 200 whose JSON is a list where create_alert reads an object."""
+    return httpx.Response(200, json=[], request=httpx.Request(method, url))
+
+
 def _thehive_answers(monkeypatch, answer, url="https://thehive.test:9000"):
     """TheHive configured with made-up values, each request to it recorded
     and answered by `answer` (None keeps the real transport), and a webhook
     that records each page instead of sending it. Returns both records.
 
     The fakes hold no assert: an AssertionError raised in one would be
-    caught by the case step and pass for the base64 case's own class."""
+    caught by the code under test and pass for the base64 case's own
+    class."""
     from types import SimpleNamespace
 
     from soc_copilot import casemgmt as casemgmt_mod
@@ -549,10 +555,13 @@ def _thehive_answers(monkeypatch, answer, url="https://thehive.test:9000"):
         (_not_found_in_base64, "https://thehive.test:9000", "AssertionError"),
         (_port_out_of_range, "https://thehive.test:9000", "ExceptionGroup"),
         (None, "https://127.0.0.1:70000", "ExceptionGroup"),
+        (None, f"https://thehive.test:{M}PORT", "InvalidURL"),
+        (_json_list_200, "https://thehive.test:9000", "AttributeError"),
     ],
     ids=[
         "html-200", "base64-404", "connect-exception-group",
-        "real-transport-port-70000",
+        "real-transport-port-70000", "real-transport-port-text",
+        "json-list-200",
     ],
 )
 async def test_a_case_failure_that_is_no_runtimeerror_does_not_fail_its_acknowledged_alert(
@@ -564,9 +573,11 @@ async def test_a_case_failure_that_is_no_runtimeerror_does_not_fail_its_acknowle
     retry that never comes, take the page after it down, and count the
     cycle as sick (docs/design/autonomy.md: --case is never fatal).
 
-    The last case keeps the real transport. 127.0.0.1 needs no lookup, and
-    the socket call refuses port 70000 while it reads the address, before
-    any connect. With the proxy variables removed, nothing leaves loopback.
+    The two real-transport cases send nothing. 127.0.0.1 needs no lookup,
+    and the socket call refuses port 70000 while it reads the address,
+    before any connect. httpx refuses the port text while it reads the URL,
+    before any transport, with the marker in its error's text. With the
+    proxy variables removed, nothing leaves loopback.
     """
     caplog.set_level(logging.DEBUG)
     sent, paged = _thehive_answers(monkeypatch, answer, url)
@@ -606,6 +617,17 @@ async def test_a_case_stopped_by_ctrl_c_or_a_cancel_is_not_swallowed(
     _thehive_answers(monkeypatch, stopped)
     with pytest.raises(error):
         await main._maybe_open_case(_alert("A1"), _escalating_inv("A1"), True)
+
+
+async def test_a_case_failure_that_is_no_runtimeerror_gives_no_case_id(
+    monkeypatch,
+):
+    """The page links whatever id the case step returns, so any id here
+    would send a link to a case that does not exist."""
+    _thehive_answers(monkeypatch, _html_sign_in_page)
+    assert await main._maybe_open_case(
+        _alert("A1"), _escalating_inv("A1"), True
+    ) is None
 
 
 async def test_acknowledgement_not_the_seen_set_ends_the_work(tmp_path):
@@ -874,6 +896,113 @@ def test_should_sync_feedback_never_starts_a_sync_after_a_stop():
     stopping = asyncio.Event()
     stopping.set()
     assert _should_sync_feedback(True, stopping, 0.0, due) is False
+
+
+# The marker sits where a URL can hold a secret, for the answers whose
+# error could quote the URL or be chained to one that does.
+MARKED_THEHIVE_URL = f"https://{M}USER:{M}PASS@thehive.test:9000/{M}PATH"
+FEEDBACK_QUERY = "/api/v1/query?name=feedback-alerts"
+
+# What the feedback sync's first read can raise past TheHiveClient, and the
+# class each one is. The last two fail while httpx reads THEHIVE_URL, before
+# any transport: a raw "/" in a password ends the authority early, so httpx
+# reads the password as the port, and its error quotes that text.
+SYNC_FAILURES = [
+    pytest.param(
+        _html_sign_in_page, MARKED_THEHIVE_URL, "JSONDecodeError",
+        id="html-200",
+    ),
+    pytest.param(
+        _not_found_in_base64, MARKED_THEHIVE_URL, "AssertionError",
+        id="base64-404",
+    ),
+    pytest.param(
+        None, f"https://u:{M}PASS/x@thehive.test", "InvalidURL",
+        id="raw-slash-in-password",
+    ),
+    pytest.param(
+        None, f"https://thehive.test:{M}PORT", "InvalidURL", id="port-text",
+    ),
+]
+
+
+async def _one_pass_of_the_watch_loop(tmp_path, monkeypatch) -> list[str]:
+    """The real _work_queue, without a lease, with the feedback sync due.
+    Its cycle is recorded instead of run, and the pause after it reports a
+    stop, so the loop ends after one pass. Returns the cycles it reached."""
+    from types import SimpleNamespace
+
+    from soc_copilot.watchdog import Watchdog
+
+    cycles: list[str] = []
+
+    async def cycle(*a, **k):
+        cycles.append("cycle")
+
+    async def stopped(stop, seconds):
+        return False
+
+    monkeypatch.setattr(main, "_run_watch_cycle", cycle)
+    monkeypatch.setattr(main, "_sleep_or_stop", stopped)
+    await main._work_queue(
+        _FakeCopilot(tmp_path, {}), _FakeSource(), set(), Watchdog(),
+        SimpleNamespace(interval=60), asyncio.Event(), feedback=True,
+    )
+    return cycles
+
+
+@pytest.mark.parametrize(("answer", "url", "name"), SYNC_FAILURES)
+async def test_a_feedback_sync_failure_that_is_no_runtimeerror_names_only_its_class(
+    tmp_path, monkeypatch, caplog, answer, url, name
+):
+    """The sync runs in every --watch with TheHive configured, and its line
+    comes back at every sync. Only our own RuntimeError's text may show in
+    it: the text of any other error may quote THEHIVE_URL, as InvalidURL
+    does with the head of a password that holds a raw "/"."""
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="soc_copilot")
+    sent, _ = _thehive_answers(monkeypatch, answer, url)
+
+    cycles = await _one_pass_of_the_watch_loop(tmp_path, monkeypatch)
+
+    assert sent == [("POST", f"{url}{FEEDBACK_QUERY}")]
+    assert cycles == ["cycle"]                      # the loop went on
+    assert _warnings(caplog) == [
+        (logging.WARNING, f"Feedback sync failed (will retry): {name}")
+    ]
+    # Lower case too: httpx lowercases a host, and an error can quote one.
+    assert M.lower() not in caplog.text.lower()
+    assert "Traceback" not in caplog.text
+
+
+async def test_a_runtimeerror_feedback_sync_failure_keeps_its_line(
+    tmp_path, monkeypatch, caplog
+):
+    async def refused(method, url, **kwargs):
+        raise httpx.ConnectError("connection refused")
+
+    _thehive_answers(monkeypatch, refused)
+
+    cycles = await _one_pass_of_the_watch_loop(tmp_path, monkeypatch)
+
+    assert cycles == ["cycle"]
+    assert _warnings(caplog) == [(
+        logging.WARNING,
+        "Feedback sync failed (will retry): TheHive was unreachable for "
+        "query 'feedback-alerts': connection refused",
+    )]
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, asyncio.CancelledError])
+async def test_a_feedback_sync_stopped_by_ctrl_c_or_a_cancel_is_not_swallowed(
+    tmp_path, monkeypatch, error
+):
+    async def stopped(method, url, **kwargs):
+        raise error()
+
+    _thehive_answers(monkeypatch, stopped)
+    with pytest.raises(error):
+        await _one_pass_of_the_watch_loop(tmp_path, monkeypatch)
 
 
 def test_the_shipped_grace_periods_cover_the_drain():
