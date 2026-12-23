@@ -18,10 +18,18 @@ request instead of the cap silently going away.
 """
 from typing import Any
 
+import httpx
 from anthropic import AsyncAnthropic
 
 from . import httpio
 from .config import settings
+
+try:
+    from httpx2 import InvalidURL as _Httpx2InvalidURL
+except ImportError:  # httpx2 is anthropic's dependency, not ours
+    _HTTPX2_INVALID_URL: tuple[type[Exception], ...] = ()
+else:
+    _HTTPX2_INVALID_URL = (_Httpx2InvalidURL,)
 
 # The longest wait before one retry.
 MAX_RETRY_WAIT_SECONDS = 60.0
@@ -51,4 +59,23 @@ def make_client() -> CappedRetryAnthropic:
     unusable = httpio.unsendable("ANTHROPIC_API_KEY", settings.ANTHROPIC_KEY)
     if unusable is not None:
         raise RuntimeError(unusable)
-    return CappedRetryAnthropic(api_key=settings.ANTHROPIC_KEY)
+    try:
+        return CappedRetryAnthropic(api_key=settings.ANTHROPIC_KEY)
+    except (ValueError, httpx.InvalidURL, *_HTTPX2_INVALID_URL) as error:
+        # anthropic 2.20.0 puts a "*" in front of a no_proxy host name
+        # (anthropic/_utils/_httpx.py:61-62), and httpx2 2.18.1 parses the
+        # pattern while the client is built (httpx2/_client.py:1524): idna
+        # refuses a "*" in front of an xn-- name, and one in front of a name
+        # with a letter outside ASCII is an InvalidURL. Neither error says
+        # which setting to fix. A proxy URL, ANTHROPIC_BASE_URL or another
+        # no_proxy entry can fail the build too, and that error can quote
+        # part of the value: a raw "/" in a proxy password puts the head of
+        # the password in an InvalidURL, and the ValueError for a scheme the
+        # client does not know quotes the user name. (UnicodeError, which
+        # idna raises, is a ValueError; any other ValueError goes out.)
+        line = httpio.build_refusal(error, anthropic=True)
+        if line is None:
+            raise
+    # After the except block, so the RuntimeError holds nothing of the error,
+    # whose text can quote a proxy's password.
+    raise RuntimeError(line) from None
