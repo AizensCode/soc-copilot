@@ -5,9 +5,9 @@ network beyond a loopback port that refuses).
 ELASTIC_URL may hold a user name and password, and httpx's errors can quote
 part of it, so the line names ELASTIC_URL and the error's class and quotes
 neither. A RuntimeError, such as an HTTP error status or a client that cannot
-be built, still reaches cli()'s one line, and an error while the answer is
-read still goes out as it is. The keys, the URL's user name and password, and
-the stand-in errors hold the marker MADEUPKEY.
+be built, still reaches cli()'s one line, and an error from parsing the answer
+(resp.json()) still goes out as it is. The keys, the URL's user name and
+password, and the stand-in errors hold the marker MADEUPKEY.
 
     uv run pytest tests/test_from_elastic_unreachable.py -v
 """
@@ -51,8 +51,10 @@ PUSH_STATUS = "Elastic returned HTTP 403 for /soc-copilot-investigations/_doc: f
 
 
 def leaked(text: str) -> bool:
-    """Whether any part of a made-up secret shows. httpx lowers the case of
-    some of what it quotes, such as the scheme it does not know."""
+    """Whether the whole marker MADEUPKEY shows, in upper or lower case or a
+    mix of both, since httpx lowers the case of some of what it quotes, such
+    as a scheme it does not know. A piece of the marker on its own, such as
+    MADEUP, is not looked for."""
     return "madeupkey" in text.lower()
 
 
@@ -275,6 +277,22 @@ def test_a_push_httpx_stops_gives_one_line_and_not_the_errors_text(
     _assert_push_line(exited, out, err, line)
 
 
+def test_an_alert_whose_push_failed_gets_no_case(monkeypatch, capsys):
+    """With --case, a push that fails ends the run before the case of that
+    alert is opened, as the traceback did."""
+    _fetch_and_investigate(monkeypatch, 1)
+    _push_raises(monkeypatch, httpx.ConnectError("MADEUPKEY"))
+    cases = []
+
+    async def record(alert, investigation, case, store=None):
+        cases.append(alert.alert_id)
+
+    monkeypatch.setattr(main_mod, "_maybe_open_case", record)
+    exited, out, err = _run(monkeypatch, capsys, "--from-elastic", "1", "--push", "--case")
+    _assert_push_line(exited, out, err, f"{PUSH_FAILED} (ConnectError). {ASK}")
+    assert cases == []
+
+
 # --- the level ----------------------------------------------------------------
 
 
@@ -336,11 +354,15 @@ def test_a_runtime_error_still_reaches_cli(monkeypatch, capsys, call, text):
     UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
     ValueError("Expecting value: line 1 column 1 (char 0)"),
 ], ids=["answer-not-utf8", "answer-not-json"])
-async def test_an_error_while_the_answer_is_read_goes_out_as_it_is(
+async def test_an_error_from_parsing_the_answer_goes_out_as_it_is(
     monkeypatch, call, error
 ):
     """resp.json() is outside _post's try, so these come from an answer that
-    did arrive, and a line saying nothing was sent would be false."""
+    did arrive, and the one line, which asks whether Elasticsearch is running,
+    would mislead. A RemoteProtocolError or a DecodingError, which httpx
+    raises while it reads the answer, is an HTTPError and gets the one line
+    instead, as the fetch's protocol-error and decoding-error rows above
+    show."""
     _, args = main_mod._parse_args(_call_raises(monkeypatch, call, error))
     with pytest.raises(type(error)) as caught:
         await main_mod._run_elastic(args)
