@@ -1141,7 +1141,24 @@ async def _run_file(args: argparse.Namespace) -> None:
     print(investigation.model_dump_json(indent=2))
 
 
+def _elastic_failure_line(head: str, error: Exception) -> str:
+    """The one line --from-elastic ends with when httpx stops a call to
+    Elasticsearch with `error`, an httpx.HTTPError or an httpx.InvalidURL.
+    `head` says which call failed. The line is chosen by the error's class
+    and never quotes its text, which can quote part of ELASTIC_URL, and
+    ELASTIC_URL may hold a user name and password."""
+    import httpx
+
+    from . import httpio
+
+    if isinstance(error, httpx.InvalidURL):
+        return f"{head}: " + httpio.URL_FALLBACK.format(url_setting="ELASTIC_URL")
+    return f"{head} ({type(error).__name__}). Is it running, and is ELASTIC_URL right?"
+
+
 async def _run_elastic(args: argparse.Namespace) -> None:
+    import httpx
+
     from .elastic import ElasticAlertSource
 
     _require_investigation_keys()
@@ -1152,7 +1169,20 @@ async def _run_elastic(args: argparse.Namespace) -> None:
         log.error("%s", e)
         sys.exit(1)
     log.info("Fetching up to %d open detection alerts from Elastic...", limit)
-    alerts = await source.fetch_alerts(limit=limit)
+    # An Elasticsearch that does not answer, or a URL httpx refuses, ends the
+    # command in one line. A RuntimeError, such as an HTTP error status or a
+    # client that cannot be built, still goes to cli(), and an error while
+    # the answer is read still goes out as it is.
+    failure = None
+    try:
+        alerts = await source.fetch_alerts(limit=limit)
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        failure = _elastic_failure_line("Could not fetch alerts from Elasticsearch", e)
+    if failure:
+        # Outside the except block, so the SystemExit has no __context__
+        # holding the httpx error.
+        log.error("%s", failure)
+        sys.exit(1)
     if not alerts:
         log.info("No open alerts found.")
         return
@@ -1186,7 +1216,21 @@ async def _run_elastic(args: argparse.Namespace) -> None:
                 )
 
             if args.push:
-                doc_id = await source.push_investigation(alert, investigation)
+                failure = None
+                try:
+                    doc_id = await source.push_investigation(alert, investigation)
+                except (httpx.HTTPError, httpx.InvalidURL) as e:
+                    failure = _elastic_failure_line(
+                        f"Pushing the investigation of {alert.alert_id} to "
+                        "Elasticsearch failed",
+                        e,
+                    )
+                if failure:
+                    # The first failure ends the command, as the traceback
+                    # did: each alert left would cost an investigation whose
+                    # push would fail too.
+                    log.error("%s", failure)
+                    sys.exit(1)
                 log.info("Pushed investigation to Elastic (doc id: %s)", doc_id)
 
             await _maybe_open_case(
