@@ -76,4 +76,6 @@ def make_client() -> CappedRetryAnthropic:
         line = httpio.build_refusal(error, anthropic=True)
         if line is None:
             raise
-        raise RuntimeError(line) from None
+    # After the except block, so the RuntimeError holds nothing of the error,
+    # whose text can quote a proxy's password.
+    raise RuntimeError(line) from None

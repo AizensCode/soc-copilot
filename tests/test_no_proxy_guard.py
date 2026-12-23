@@ -314,6 +314,7 @@ def test_make_client_names_the_variable_and_the_entry(
     error = caught.value
     assert str(error) == sentence(variable, entry, kind)
     assert error.__cause__ is None and error.__suppress_context__
+    assert error.__context__ is None
     assert "MADEUPKEY" not in shown(error)
 
 
@@ -367,6 +368,7 @@ def test_make_client_blames_no_entry_without_a_suspect_one(
     error = caught.value
     assert str(error) == unread(REFUSAL_CLASSES[refusal], names)
     assert error.__cause__ is None and error.__suppress_context__
+    assert error.__context__ is None
     assert "MADEUPKEY" not in shown(error)
 
 
@@ -447,6 +449,7 @@ def test_a_bad_base_url_is_not_blamed_on_a_list_holding_a_star(monkeypatch):
     error = caught.value
     assert str(error) == unread("InvalidURL", "ANTHROPIC_BASE_URL and no_proxy")
     assert error.__cause__ is None and error.__suppress_context__
+    assert error.__context__ is None
     assert "notaport" not in shown(error)
 
 
@@ -500,6 +503,7 @@ def test_the_real_client_gives_one_line_and_no_value(monkeypatch, environment, l
     error = caught.value
     assert str(error) == line
     assert error.__cause__ is None and error.__suppress_context__
+    assert error.__context__ is None
     assert "MADEUPKEY" not in shown(error)
 
 
@@ -577,6 +581,7 @@ async def test_a_request_gives_one_line_and_no_value(
     error = caught.value
     assert str(error) == line
     assert error.__cause__ is None and error.__suppress_context__
+    assert error.__context__ is None
     assert "MADEUPKEY" not in shown(error)
 
 
@@ -744,6 +749,7 @@ async def test_an_unknown_proxy_scheme_is_not_blamed_on_a_no_proxy_entry(monkeyp
     error = caught.value
     assert str(error) == _line_at(site, "ValueError", "HTTPS_PROXY")
     assert error.__cause__ is None and error.__suppress_context__
+    assert error.__context__ is None
     assert "MADEUPKEY" not in shown(error)
 
 
@@ -807,6 +813,7 @@ def test_the_lease_client_gives_one_line_and_no_value(monkeypatch, environment, 
     error = caught.value
     assert str(error) == line
     assert error.__cause__ is None and error.__suppress_context__
+    assert error.__context__ is None
     assert "MADEUPKEY" not in shown(error)
 
 

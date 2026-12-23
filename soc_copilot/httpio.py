@@ -186,7 +186,9 @@ def build_client(client_class: type[_Client], **kwargs) -> _Client:
         line = build_refusal(error, anthropic=False)
         if line is None:
             raise
-        raise RuntimeError(line) from None
+    # After the except block, so the RuntimeError holds nothing of the error,
+    # whose text can quote a proxy's password.
+    raise RuntimeError(line) from None
 
 
 # --- a value no header can carry -----------------------------------------------
