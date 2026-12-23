@@ -530,9 +530,18 @@ hold a password. Remove that entry from it wherever soc-copilot runs
 the shell) and restart. Any other proxy value the clients cannot read,
 such as a raw `/` in a password in `HTTPS_PROXY`, stops soc-copilot with
 one line that names the error and the settings that are set, and none of
-their values. For a proxy URL whose scheme the clients do not know, such as
-`ftp://`, that line names only the proxy URL settings that are set. Check
-each setting the line names in those same places and restart.
+their values, when a client built at startup cannot read it. For a proxy
+URL whose scheme the clients do not know, such as `ftp://`, that line
+names only the proxy URL settings that are set. Under `--watch`, a value
+only the HTTP client refuses, such as `http://xn--x.example` in
+`no_proxy`, stops soc-copilot this way only with `--lease` or
+`HISTORY_BACKEND=elastic`, which build an HTTP client before the
+`Watching ...` line. Without either, the watch starts and each poll cycle
+logs that line. The watchdog's pages fail with it too
+(`HEALTH: could not page webhook (...)`), so nobody is paged, and the
+loop runs until the watchdog ends it with `Watch loop exiting: ...` and
+exit code 2. Check each setting the line names in those same places and
+restart.
 
 **The history files are the copilot's memory.** Losing them loses
 prior-sighting context, dedup anchors, the scorecard's evidence, and
