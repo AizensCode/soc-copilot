@@ -1,8 +1,11 @@
 """Unit tests for the TheHive case-management output (API-free).
 
 `investigation_to_alert` is a pure function checked against the payload
-shape in TheHive 5's OpenAPI spec; the HTTP layer uses MockTransport. No
-TheHive server and no Anthropic API are involved.
+shape in TheHive 5's OpenAPI spec; the HTTP layer uses MockTransport. The
+`--sync-feedback` tests instead drive cli(), or `_run_sync_feedback` for an
+interrupt, with TheHive faked at `httpio.request`, or with httpx refusing
+the URL before any transport. No TheHive server and no Anthropic API are
+involved.
 
     uv run pytest tests/test_casemgmt.py -v
 """

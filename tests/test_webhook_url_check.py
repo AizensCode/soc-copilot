@@ -295,7 +295,8 @@ def test_a_known_message_with_a_value_appended_gets_the_fixed_phrase(text):
 
 
 # A raw 0xFF byte in the environment reaches Python as this lone surrogate,
-# and httpx then fails with a UnicodeEncodeError, which is no InvalidURL.
+# and in a path or a password httpx then fails with a UnicodeEncodeError,
+# which is no InvalidURL.
 BYTE = "\udcff"
 
 

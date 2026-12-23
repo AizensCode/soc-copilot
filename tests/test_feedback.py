@@ -357,8 +357,7 @@ async def test_maybe_open_case_keeps_the_case_whatever_fails_its_provenance_writ
         f"Opened alert ~obj-123 but failed to record its provenance "
         f"({shown}); a later ruling on ALRT-Y may not sync.",
     )]
-    # The marker shows only where `shown` puts it, in either case.
-    assert caplog.text.lower().count(M.lower()) == shown.lower().count(M.lower())
+    assert M.lower() not in caplog.text.lower()
 
 
 @pytest.mark.parametrize("error", [KeyboardInterrupt, asyncio.CancelledError])

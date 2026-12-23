@@ -482,7 +482,8 @@ async def _html_sign_in_page(method, url, **kwargs):
 
 async def _not_found_in_base64(method, url, **kwargs):
     """A 404 labelled with a codec that turns bytes into bytes, so reading
-    its text raises inside create_alert's handler for HTTP errors."""
+    its text raises inside TheHiveClient's handler for HTTP errors
+    (create_alert's in the case step, `_query`'s in the feedback sync)."""
     response = httpx.Response(
         404, headers={"content-type": "text/plain; charset=base64"},
         content=f"no such route {M}BODY".encode(),
@@ -905,8 +906,9 @@ FEEDBACK_QUERY = "/api/v1/query?name=feedback-alerts"
 
 # What the feedback sync's first read can raise past TheHiveClient, and the
 # class each one is. The last two fail while httpx reads THEHIVE_URL, before
-# any transport: a raw "/" in a password ends the authority early, so httpx
-# reads the password as the port, and its error quotes that text.
+# any transport. A raw "/" in a password ends the authority early, so httpx
+# reads the password's head as the port, and its error quotes that head. A
+# port that is text is quoted as it stands.
 SYNC_FAILURES = [
     pytest.param(
         _html_sign_in_page, MARKED_THEHIVE_URL, "JSONDecodeError",

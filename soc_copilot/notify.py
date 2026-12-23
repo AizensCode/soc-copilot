@@ -122,8 +122,12 @@ class WebhookClient:
         self._client = client
 
     async def post(self, payload: dict) -> None:
-        """POST the payload; raises RuntimeError on HTTP failure. The
-        caller treats notification as never-fatal and catches.
+        """POST the payload. An HTTP failure it can translate, a status or
+        a transport error, raises RuntimeError with no chain. Some failures
+        get out as their own class: an error page whose text cannot be
+        decoded, a port outside 0 to 65535 (an ExceptionGroup), a host idna
+        refuses. The caller treats notification as never-fatal and catches
+        them all.
 
         Marked replayable although a page is not idempotent: this
         channel only ever fires for escalations and campaigns, so the

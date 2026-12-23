@@ -2456,13 +2456,15 @@ async def _run_watch(args: argparse.Namespace) -> None:
         except httpx.InvalidURL as e:
             reason = _webhook_url_reason(e, settings.WEBHOOK_URL)
         except UnicodeError:
-            # A byte that is not UTF-8 reaches Python as a lone surrogate,
-            # and httpx fails to encode it with a UnicodeEncodeError, not
-            # an InvalidURL.
+            # A byte that is not UTF-8 reaches Python as a lone surrogate.
+            # In the user name, password, path or query, httpx fails to
+            # encode it with a UnicodeEncodeError, not an InvalidURL; in the
+            # host or the port it raises the InvalidURL handled above.
             reason = "it holds a byte that is not valid UTF-8", ""
         else:
             # httpx accepts any integer as the port, and at page time the
-            # connect raises OverflowError for one outside this range.
+            # connect fails for one outside this range, with an
+            # OverflowError inside an ExceptionGroup.
             if port is not None and not 0 <= port <= 65535:
                 reason = "its port is outside 0 to 65535", ""
         if reason:
