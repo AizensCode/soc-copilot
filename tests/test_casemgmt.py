@@ -376,8 +376,7 @@ def _sync_feedback_from_the_command_line(tmp_path, monkeypatch, capsys):
         logger.handlers = saved_handlers
         logger.setLevel(saved_level)
     out, err = capsys.readouterr()
-    # The exit carries no error along: the error's text or its chain can
-    # quote THEHIVE_URL.
+    # The exit carries no error along.
     assert exc.value.__context__ is None
     assert exc.value.__cause__ is None
     return exc.value.code, out, err
@@ -395,10 +394,8 @@ def test_sync_feedback_ends_in_one_line_naming_the_class_of_an_error_not_ours(
     tmp_path, monkeypatch, caplog, capsys, answer, url, name
 ):
     """Anything but a RuntimeError went past _run_sync_feedback and cli(),
-    and the run ended in a traceback, which prints the error's text and its
-    chain. InvalidURL quotes the head of a password that holds a raw "/",
-    and the error raised while reading the base64 404 is chained to the
-    HTTPStatusError, whose text holds the whole URL."""
+    and the run ended in a traceback, which prints the error's text.
+    InvalidURL quotes the head of a password that holds a raw "/"."""
     caplog.set_level(logging.DEBUG)
     sent, _ = _thehive_answers(monkeypatch, answer, url)
 

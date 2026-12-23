@@ -750,16 +750,13 @@ async def _run_sync_feedback() -> None:
         failed = True
     except Exception as e:
         # Escaping, it would end the run in a traceback, which prints its
-        # text and its chain: InvalidURL quotes part of THEHIVE_URL, and an
-        # error raised while reading a 404 is chained to the HTTPStatusError,
-        # whose text holds the whole URL. So only the class is named.
+        # text, and InvalidURL quotes part of THEHIVE_URL. So only the class
+        # is named.
         log.error("Feedback sync failed: %s", type(e).__name__)
         failed = True
     if failed:
         # Outside the except blocks, so the SystemExit has no __context__
-        # holding the error. Its text or its chain can quote THEHIVE_URL:
-        # our own RuntimeError is raised from the httpx error, and an
-        # HTTPStatusError's text holds the whole URL.
+        # holding the error.
         sys.exit(1)
     if rejected:
         _print_rejected_rulings(rejected)

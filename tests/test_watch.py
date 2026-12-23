@@ -904,8 +904,7 @@ def test_should_sync_feedback_never_starts_a_sync_after_a_stop():
     assert _should_sync_feedback(True, stopping, 0.0, due) is False
 
 
-# The marker sits where a URL can hold a secret, for the answers whose
-# error could quote the URL or be chained to one that does.
+# The marker sits where a URL can hold a secret.
 MARKED_THEHIVE_URL = f"https://{M}USER:{M}PASS@thehive.test:9000/{M}PATH"
 FEEDBACK_QUERY = "/api/v1/query?name=feedback-alerts"
 
