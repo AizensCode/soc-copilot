@@ -374,8 +374,8 @@ def _shown_entry(entry: str) -> str:
     it holds an "@", described without any part of it."""
     if "@" in entry:
         if "://" in entry:
-            return "an entry written as a URL with a user name"
-        return "an entry with a user name"
+            return "an entry written as a URL with an @ in it"
+        return "an entry with an @ in it"
     kind = (
         "a punycode name (one with xn--)" if entry.isascii()
         else "a name with a letter outside ASCII"

@@ -11,6 +11,7 @@ password, and the stand-in errors hold the marker MADEUPKEY.
 
     uv run pytest tests/test_from_elastic_unreachable.py -v
 """
+import asyncio
 import dataclasses
 import json
 import logging
@@ -277,6 +278,25 @@ def test_a_push_httpx_stops_gives_one_line_and_not_the_errors_text(
     _assert_push_line(exited, out, err, line)
 
 
+def test_a_line_break_in_the_alert_id_stays_on_the_push_line(monkeypatch, capsys):
+    """The push line shows the alert id through httpio.printable, so a line
+    break in the id shows as \\n and the failure stays one line, the last."""
+    _fetch_and_investigate(monkeypatch, 1)
+    alert = ALERTS[0].model_copy(update={"alert_id": "ALRT-PUSH-1\nINFO forged line"})
+
+    async def fetch(self, limit=3, status="open"):
+        return [alert]
+
+    monkeypatch.setattr(elastic_mod.ElasticAlertSource, "fetch_alerts", fetch)
+    _push_raises(monkeypatch, httpx.ConnectError("MADEUPKEY"))
+    exited, out, err = _run(monkeypatch, capsys, "--from-elastic", "1", "--push")
+    _assert_push_line(
+        exited, out, err,
+        "Pushing the investigation of ALRT-PUSH-1\\nINFO forged line to "
+        f"Elasticsearch failed (ConnectError). {ASK}",
+    )
+
+
 def test_an_alert_whose_push_failed_gets_no_case(monkeypatch, capsys):
     """With --case, a push that fails ends the run before the case of that
     alert is opened, as the traceback did."""
@@ -365,6 +385,22 @@ async def test_an_error_from_parsing_the_answer_goes_out_as_it_is(
     show."""
     _, args = main_mod._parse_args(_call_raises(monkeypatch, call, error))
     with pytest.raises(type(error)) as caught:
+        await main_mod._run_elastic(args)
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("call", ["fetch", "push"])
+@pytest.mark.parametrize("error_class", [
+    KeyboardInterrupt, asyncio.CancelledError,
+], ids=["KeyboardInterrupt", "CancelledError"])
+async def test_an_interrupt_goes_out_as_it_is(monkeypatch, call, error_class):
+    """Only an httpx.HTTPError or an httpx.InvalidURL from the fetch or the
+    push becomes the one line. Ctrl+C reaches the coroutine as a
+    CancelledError, and it and a KeyboardInterrupt go out as they are, so an
+    interrupted run is never blamed on Elasticsearch."""
+    error = error_class()
+    _, args = main_mod._parse_args(_call_raises(monkeypatch, call, error))
+    with pytest.raises(error_class) as caught:
         await main_mod._run_elastic(args)
     assert caught.value is error
 

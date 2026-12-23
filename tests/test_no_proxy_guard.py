@@ -15,6 +15,7 @@ value. The values here hold the marker MADEUPKEY in every part that could.
 
     uv run pytest tests/test_no_proxy_guard.py -v
 """
+import asyncio
 import contextlib
 import dataclasses
 import json
@@ -68,8 +69,8 @@ ALL_EIGHT = (
     "NO_PROXY and no_proxy"
 )
 ALL_SIX = "HTTPS_PROXY, https_proxy, HTTP_PROXY, http_proxy, ALL_PROXY and all_proxy"
-WITH_A_USER = "an entry written as a URL with a user name"
-BARE_WITH_A_USER = "an entry with a user name"
+WITH_A_USER = "an entry written as a URL with an @ in it"
+BARE_WITH_A_USER = "an entry with an @ in it"
 
 
 def unread(error_class: str, names: str) -> str:
@@ -159,9 +160,10 @@ def test_without_punycode_only_a_letter_outside_ascii_counts(monkeypatch):
     assert httpio.no_proxy_entry(punycode=True) == ("no_proxy", PUNY)
 
 
+# fixn-up.example is no punycode name, though it holds "xn-".
 CLEAN = (
     "localhost,127.0.0.1,::1,10.0.0.0/8,.example.com,*.example.com,"
-    "example.com:8080,http://example.com"
+    "example.com:8080,fixn-up.example,http://example.com"
 )
 
 
@@ -175,7 +177,8 @@ def test_a_clean_list_gives_none(monkeypatch, value, punycode):
 
 
 @pytest.mark.parametrize("value", [
-    f"*,{PUNY}", f"{ACCENTED},*", f"localhost, * ,{PUNY}", f"{ACCENTED},\t*",
+    f"*,{PUNY},{ACCENTED}", f"{ACCENTED},*", f"localhost, * ,{PUNY},{ACCENTED}",
+    f"{ACCENTED},\t*",
 ], ids=["star-first", "star-last", "star-in-spaces", "star-after-a-tab"])
 @pytest.mark.parametrize("punycode", [True, False])
 def test_a_star_anywhere_gives_none(monkeypatch, value, punycode):
@@ -416,6 +419,29 @@ def test_make_client_lets_a_credentials_error_out(monkeypatch):
     monkeypatch.setenv("no_proxy", PUNY)
     raised = _refuse(monkeypatch, anthropic.CredentialsError)
     with pytest.raises(anthropic.CredentialsError) as caught:
+        make_client()
+    assert caught.value is raised[0]
+
+
+# None of these says that a setting holds a value the client cannot read, so
+# a guard lets each one out as it is.
+OTHER_ERRORS = {
+    "KeyboardInterrupt": KeyboardInterrupt,
+    "CancelledError": asyncio.CancelledError,
+    "RuntimeError": RuntimeError,
+    "OSError": OSError,
+}
+
+
+@pytest.mark.parametrize("other", list(OTHER_ERRORS))
+def test_make_client_lets_other_errors_out(monkeypatch, other):
+    """The guard turns only the errors for a value the client cannot read into
+    the line: a UnicodeError, an InvalidURL of httpx or httpx2, or the
+    ValueError for a proxy scheme it does not know. Anything else goes out
+    unchanged, even beside an entry the helper names."""
+    monkeypatch.setenv("no_proxy", PUNY)
+    raised = _refuse(monkeypatch, OTHER_ERRORS[other])
+    with pytest.raises(OTHER_ERRORS[other]) as caught:
         make_client()
     assert caught.value is raised[0]
 
@@ -699,6 +725,26 @@ async def test_an_error_after_the_build_comes_out_as_it_is(
         await _send(transport, url, headers=headers)
 
 
+async def test_the_client_a_request_builds_gets_its_timeout(monkeypatch):
+    """Each transport builds its own client with the timeout it was given,
+    not httpx's default."""
+    seen = []
+    clients = {"sync": httpx.Client, "async": httpx.AsyncClient}
+
+    def stand_in(kind):
+        def build(**kwargs):
+            seen.append((kind, kwargs.get("timeout")))
+            return clients[kind](transport=httpx.MockTransport(_answer), **kwargs)
+
+        return build
+
+    monkeypatch.setattr(httpx, "Client", stand_in("sync"))
+    monkeypatch.setattr(httpx, "AsyncClient", stand_in("async"))
+    httpio.request_sync("GET", "http://127.0.0.1:9/", timeout=7.0)
+    await httpio.request("GET", "http://127.0.0.1:9/", timeout=7.0)
+    assert seen == [("sync", 7.0), ("async", 7.0)]
+
+
 # --- a proxy scheme the clients do not know -----------------------------------
 
 # The error for it says a proxy URL is the cause, so the line names only the
@@ -829,6 +875,22 @@ def test_the_lease_client_lets_another_value_error_out(monkeypatch, words):
     assert caught.value is error
 
 
+@pytest.mark.parametrize("site", [*TRANSPORTS, "lease"])
+@pytest.mark.parametrize("other", list(OTHER_ERRORS))
+async def test_a_client_httpio_builds_lets_other_errors_out(monkeypatch, site, other):
+    """The same rule where build_client builds the client: for a request of
+    either transport and for the lease."""
+    monkeypatch.setenv("no_proxy", ACCENTED)
+    error = OTHER_ERRORS[other](PROXY)
+    _refuse_builds(monkeypatch, error)
+    with pytest.raises(OTHER_ERRORS[other]) as caught:
+        if site == "lease":
+            lease.http_client()
+        else:
+            await _send(site)
+    assert caught.value is error
+
+
 # --- through the CLI ----------------------------------------------------------
 
 ALERT = {
@@ -877,7 +939,7 @@ def _start(monkeypatch, capsys, argv):
     return exited.value.code, printed.out, printed.err
 
 
-@pytest.mark.parametrize("command", ["ask", "watch", "one-shot"])
+@pytest.mark.parametrize("command", ["ask", "watch", "watch-lease", "one-shot"])
 def test_a_start_prints_one_configuration_line(
     monkeypatch, capsys, tmp_path, command
 ):
@@ -889,6 +951,7 @@ def test_a_start_prints_one_configuration_line(
     argv = {
         "ask": ["--ask", ALERT["alert_id"]],
         "watch": ["--watch"],
+        "watch-lease": ["--watch", "--lease"],
         "one-shot": [str(alert)],
     }[command]
     code, out, err = _start(monkeypatch, capsys, argv)

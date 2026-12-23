@@ -1159,6 +1159,7 @@ def _elastic_failure_line(head: str, error: Exception) -> str:
 async def _run_elastic(args: argparse.Namespace) -> None:
     import httpx
 
+    from . import httpio
     from .elastic import ElasticAlertSource
 
     _require_investigation_keys()
@@ -1221,8 +1222,8 @@ async def _run_elastic(args: argparse.Namespace) -> None:
                     doc_id = await source.push_investigation(alert, investigation)
                 except (httpx.HTTPError, httpx.InvalidURL) as e:
                     failure = _elastic_failure_line(
-                        f"Pushing the investigation of {alert.alert_id} to "
-                        "Elasticsearch failed",
+                        f"Pushing the investigation of {httpio.printable(alert.alert_id)} "
+                        "to Elasticsearch failed",
                         e,
                     )
                 if failure:
