@@ -7,10 +7,13 @@ rendering that puts ANALYST RULED in front of the model.
 
     uv run pytest tests/test_feedback.py -v
 """
+import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 
 import httpx
+import pytest
 
 from soc_copilot.casemgmt import TheHiveClient, sync_dispositions
 from soc_copilot.copilot import SOCCopilot
@@ -307,6 +310,75 @@ async def test_maybe_open_case_survives_a_ledger_write_failure(
     )
     assert case_id == "~obj-123"                    # the case was NOT lost
     assert "failed to record its provenance" in caplog.text
+
+
+M = "MADEUPKEY"
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (RuntimeError(f"unexpected {M}SECRET"), "RuntimeError"),
+        (httpx.InvalidURL(f"Invalid port: '{M}PORT'"), "InvalidURL"),
+        (OSError("disk full"), "disk full"),
+    ],
+    ids=["runtimeerror", "other-class-with-marker", "oserror"],
+)
+async def test_maybe_open_case_keeps_the_case_whatever_fails_its_provenance_write(
+    tmp_path, monkeypatch, caplog, error, shown
+):
+    """The ledger is a local file in every mode, and a local file fails
+    with OSError, which keeps its text in the line. Anything else is
+    unexpected there, so it shows only its class, a RuntimeError too.
+    Escaping, any of them would fail an alert whose case is already
+    open."""
+    import soc_copilot.casemgmt as casemgmt
+    from soc_copilot.main import _maybe_open_case
+
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(casemgmt, "TheHiveClient", _FakeThehive)
+    store = _store(tmp_path)
+
+    def fail(*a, **k):
+        raise error
+
+    monkeypatch.setattr(store, "record_created_alert", fail)
+
+    case_id = await _maybe_open_case(
+        _alert("ALRT-Y", ["2.2.2.2"]), _inv("ALRT-Y"), case=True, store=store
+    )
+
+    assert case_id == "~obj-123"
+    assert [
+        (r.levelno, r.getMessage())
+        for r in caplog.records if r.levelno >= logging.WARNING
+    ] == [(
+        logging.WARNING,
+        f"Opened alert ~obj-123 but failed to record its provenance "
+        f"({shown}); a later ruling on ALRT-Y may not sync.",
+    )]
+    assert M.lower() not in caplog.text.lower()
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, asyncio.CancelledError])
+async def test_a_provenance_write_stopped_by_ctrl_c_or_a_cancel_is_not_swallowed(
+    tmp_path, monkeypatch, error
+):
+    import soc_copilot.casemgmt as casemgmt
+    from soc_copilot.main import _maybe_open_case
+
+    monkeypatch.setattr(casemgmt, "TheHiveClient", _FakeThehive)
+    store = _store(tmp_path)
+
+    def stopped(*a, **k):
+        raise error()
+
+    monkeypatch.setattr(store, "record_created_alert", stopped)
+
+    with pytest.raises(error):
+        await _maybe_open_case(
+            _alert("ALRT-Y", ["2.2.2.2"]), _inv("ALRT-Y"), case=True, store=store
+        )
 
 
 # --- Elastic annotation ------------------------------------------------------

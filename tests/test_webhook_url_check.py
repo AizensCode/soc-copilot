@@ -7,6 +7,7 @@ These tests drive the real _run_watch up to that check, with a real Settings
 before any request.
 """
 import dataclasses
+import json
 import logging
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 import soc_copilot.config as config_mod
 import soc_copilot.elastic as elastic_mod
 from soc_copilot import main as main_mod
+from soc_copilot.logsetup import configure_logging
 
 TOKEN_PARTS = ("MADEUPKEY", "SECRET")
 
@@ -290,3 +292,122 @@ def test_a_known_message_with_a_value_appended_gets_the_fixed_phrase(text):
     reason, hint = main_mod._webhook_url_reason(httpx.InvalidURL(text), "x")
     assert reason == FIXED_PHRASE
     assert hint == ""
+
+
+# A raw 0xFF byte in the environment reaches Python as this lone surrogate,
+# and in a path or a password httpx then fails with a UnicodeEncodeError,
+# which is no InvalidURL.
+BYTE = "\udcff"
+
+
+def _hook(port="", password=f"{M}PASS", path=f"{M}PATH"):
+    """A made-up webhook URL with the marker in its user name, password,
+    path and query."""
+    return (
+        f"https://{M}USER:{password}@hooks.example.invalid{port}"
+        f"/services/{path}?sig={M}QUERY"
+    )
+
+
+def _refusal(reason):
+    """The whole line the check logs for a reason that has no hint."""
+    return (
+        f"WEBHOOK_URL is not a usable URL ({reason}). Its value is not "
+        "shown, because a webhook URL holds its own secret."
+    )
+
+
+@pytest.mark.parametrize("log_format", ["text", "json"])
+@pytest.mark.parametrize(
+    "url",
+    [_hook(path=f"{M}PATH{BYTE}"), _hook(password=f"{M}PASS{BYTE}")],
+    ids=["byte-in-path", "byte-in-password"],
+)
+async def test_a_byte_that_is_not_utf8_is_refused_in_one_line(
+    monkeypatch, capsys, url, log_format
+):
+    logger = logging.getLogger("soc_copilot")
+    saved_handlers, saved_level = list(logger.handlers), logger.level
+    configure_logging(log_format, "INFO")
+    try:
+        with pytest.raises(SystemExit) as exc:
+            await _drive(monkeypatch, url)
+    finally:
+        logger.handlers = saved_handlers
+        logger.setLevel(saved_level)
+
+    assert exc.value.code == 1
+    assert exc.value.__context__ is None
+    assert exc.value.__cause__ is None
+    err = capsys.readouterr().err
+    lines = [ln for ln in err.splitlines() if ln]
+    if log_format == "json":
+        lines = [json.loads(ln)["msg"] for ln in lines]
+    assert [ln for ln in lines if "WEBHOOK_URL" in ln] == [
+        _refusal("it holds a byte that is not valid UTF-8")
+    ]
+    assert M not in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize("port", [":70000", ":65536", ":-1"])
+async def test_a_port_outside_0_to_65535_is_refused(monkeypatch, caplog, port):
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(SystemExit) as exc:
+        await _drive(monkeypatch, _hook(port=port))
+    assert exc.value.code == 1
+    assert [
+        r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR
+    ] == [_refusal("its port is outside 0 to 65535")]
+    assert M not in caplog.text + repr(exc.value)
+
+
+@pytest.mark.parametrize(
+    "port", [":65535", ":443", "", ":0"], ids=["65535", "443", "none", "0"]
+)
+async def test_a_port_from_0_to_65535_or_none_passes(monkeypatch, caplog, port):
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(_Reached):
+        await _drive(monkeypatch, _hook(port=port))
+    assert "WEBHOOK_URL is not a usable URL" not in caplog.text
+
+
+# The keys urlparse validates (httpx/_urlparse.py:140-149): the only names
+# httpx 0.29.0 can put in a component slot.
+COMPONENT_NAMES = (
+    "scheme", "authority", "path", "query", "fragment", "userinfo", "host",
+    "port",
+)
+COMPONENT_SHAPES = {
+    "too-long": "URL component '{}' too long",
+    "invalid": "Invalid URL component '{}'",
+    "control": "Invalid non-printable ASCII character in URL {} component,"
+               " '\\t' at position 3.",
+}
+
+
+@pytest.mark.parametrize("shape", list(COMPONENT_SHAPES))
+@pytest.mark.parametrize("name", COMPONENT_NAMES)
+def test_each_name_httpx_can_put_in_a_component_slot_shows_whole(name, shape):
+    import httpx
+
+    text = COMPONENT_SHAPES[shape].format(name)
+    # The control-character line drops httpx's full stop, as it does for
+    # the shape that names no component.
+    shown = text[:-1] if shape == "control" else text
+    assert main_mod._webhook_url_reason(httpx.InvalidURL(text), "x") == (
+        shown, ""
+    )
+
+
+@pytest.mark.parametrize("shape", list(COMPONENT_SHAPES))
+@pytest.mark.parametrize("name", ["secret", "netloc"])
+def test_a_name_httpx_cannot_put_in_a_component_slot_gets_the_fixed_phrase(
+    name, shape
+):
+    import httpx
+
+    text = COMPONENT_SHAPES[shape].format(name)
+    assert main_mod._webhook_url_reason(httpx.InvalidURL(text), "x") == (
+        FIXED_PHRASE, ""
+    )

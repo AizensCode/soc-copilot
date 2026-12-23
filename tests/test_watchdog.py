@@ -7,9 +7,17 @@ if it persists, a non-zero exit a supervisor can act on.
 
     uv run pytest tests/test_watchdog.py -v
 """
+import asyncio
+import logging
+
+import httpx
 import pytest
 
-from soc_copilot.main import _act_on_watch_health, _watch_once
+from soc_copilot.main import (
+    _act_on_watch_health,
+    _page_watch_health,
+    _watch_once,
+)
 from soc_copilot.watchdog import CycleReport, Watchdog
 
 # --- what counts as sick -----------------------------------------------------
@@ -233,8 +241,18 @@ async def test_exit_goodbye_page_carries_text_too(monkeypatch):
     assert "exiting" in payload["text"]
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.InvalidURL("Invalid port: 'notaport'"),
+        # Neither an InvalidURL nor a ValueError: an error page whose text
+        # cannot be decoded can raise one while post() reads it.
+        TypeError("sequence item 0: expected str instance, bytes found"),
+    ],
+    ids=["invalid-url", "type-error"],
+)
 async def test_a_webhook_raising_a_non_runtimeerror_never_kills_the_loop(
-    monkeypatch, caplog
+    monkeypatch, caplog, error
 ):
     """httpx.InvalidURL subclasses Exception, not HTTPError, so it walked
     straight past a RuntimeError-only catch and crashed the entire watch
@@ -243,12 +261,12 @@ async def test_a_webhook_raising_a_non_runtimeerror_never_kills_the_loop(
     best-effort by contract: NOTHING may escape it."""
     _configure_webhook(monkeypatch)
 
-    async def invalid_url(self, payload):
-        raise ValueError("Invalid port: 'notaport'")
+    async def raising(self, payload):
+        raise error
 
-    monkeypatch.setattr(_CapturingWebhook, "post", invalid_url)
+    monkeypatch.setattr(_CapturingWebhook, "post", raising)
     await _act_on_watch_health("page", 3)           # must not raise
-    assert "could not page webhook" in caplog.text
+    assert f"could not page webhook ({type(error).__name__})" in caplog.text
 
 
 async def test_exit_action_pages_then_raises_a_nonzero_systemexit(monkeypatch):
@@ -283,6 +301,96 @@ async def test_a_failing_webhook_never_kills_the_loop(monkeypatch, caplog):
     monkeypatch.setattr(_CapturingWebhook, "post", boom)
     await _act_on_watch_health("page", 3)           # must not raise
     assert "could not page webhook" in caplog.text
+
+
+_SICK = (
+    "soc-copilot watch loop is unhealthy: 3 consecutive cycles completed "
+    "no work."
+)
+
+
+def _alarms(caplog) -> list[tuple[int, str]]:
+    return [
+        (r.levelno, r.getMessage())
+        for r in caplog.records if r.levelno >= logging.WARNING
+    ]
+
+
+async def test_a_health_page_failure_that_is_no_runtimeerror_names_only_its_class(
+    monkeypatch, caplog
+):
+    """A WEBHOOK_URL whose `xn--` host has a label idna refuses passes the
+    startup check. The real client then fails while httpx builds the
+    request, before any transport, with an error whose text quotes that
+    label. Only our own RuntimeError's text may show in the health line."""
+    import dataclasses
+
+    import httpx
+
+    import soc_copilot.config as config_mod
+    from soc_copilot import notify as notify_mod
+    from tests.test_watch import M, _no_proxy_settings
+
+    url = (
+        f"https://{M}USER:{M}PASS@xn--bcher-kva.madeupkey_sec.example"
+        f"/services/{M}PATH?sig={M}QUERY"
+    )
+    _no_proxy_settings(monkeypatch)
+    settings = dataclasses.replace(config_mod.Settings(), WEBHOOK_URL=url)
+    monkeypatch.setattr(config_mod, "settings", settings)
+    monkeypatch.setattr(notify_mod, "settings", settings)
+    reached = []
+
+    async def refuse(self, request):
+        reached.append(str(request.url))
+        pytest.fail("the health page reached a transport")
+
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", refuse
+    )
+    caplog.set_level(logging.DEBUG)
+
+    await _page_watch_health(_SICK)
+
+    assert reached == []                            # nothing was sent
+    assert _alarms(caplog) == [(
+        logging.ERROR,
+        f"HEALTH: could not page webhook (InvalidCodepoint) \u2014 {_SICK}",
+    )]
+    # Lower case too: the label httpx quotes is `madeupkey_sec`.
+    assert M.lower() not in caplog.text.lower()
+    assert "Traceback" not in caplog.text
+
+
+async def test_a_runtimeerror_health_page_failure_keeps_its_line(
+    monkeypatch, caplog
+):
+    _configure_webhook(monkeypatch)
+
+    async def boom(self, payload):
+        raise RuntimeError("Webhook returned HTTP 500: upstream boom")
+
+    monkeypatch.setattr(_CapturingWebhook, "post", boom)
+    await _page_watch_health(_SICK)
+    assert _alarms(caplog) == [(
+        logging.ERROR,
+        "HEALTH: could not page webhook (Webhook returned HTTP 500: "
+        f"upstream boom) \u2014 {_SICK}",
+    )]
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, asyncio.CancelledError])
+async def test_a_health_page_stopped_by_ctrl_c_or_a_cancel_is_not_swallowed(
+    monkeypatch, error
+):
+    _configure_webhook(monkeypatch)
+
+    async def stopped(self, payload):
+        raise error()
+
+    monkeypatch.setattr(_CapturingWebhook, "post", stopped)
+    with pytest.raises(error):
+        await _page_watch_health(_SICK)
 
 
 # --- the report the cycle actually files -------------------------------------

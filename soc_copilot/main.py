@@ -742,10 +742,21 @@ async def _run_sync_feedback() -> None:
 
     store = open_store()
     known = {r["alert_id"] for r in store.iter_records()}
+    failed = False
     try:
         changed, total, rejected = await sync_dispositions(TheHiveClient(), store)
     except RuntimeError as e:
         log.error("%s", e)
+        failed = True
+    except Exception as e:
+        # Escaping, it would end the run in a traceback, which prints its
+        # text, and InvalidURL quotes part of THEHIVE_URL. So only the class
+        # is named.
+        log.error("Feedback sync failed: %s", type(e).__name__)
+        failed = True
+    if failed:
+        # Outside the except blocks, so the SystemExit has no __context__
+        # holding the error.
         sys.exit(1)
     if rejected:
         _print_rejected_rulings(rejected)
@@ -791,6 +802,14 @@ async def _maybe_open_case(
     except RuntimeError as e:
         log.warning("Case creation failed: %s", e)
         return None
+    except Exception as e:
+        # In --watch the alert is acknowledged and recorded as completed by
+        # now, so an error that escaped here would be logged as the alert's
+        # own, promise a retry that never comes and lose the page after it.
+        # Only the class is named: the text of an error that is not our own
+        # may quote THEHIVE_URL or what TheHive sent back.
+        log.warning("Case creation failed: %s", type(e).__name__)
+        return None
     log.info("Opened TheHive alert %s (%s)", case_id, reason)
     if store is not None:
         # The provenance write is what lets a future ruling on this alert
@@ -801,10 +820,21 @@ async def _maybe_open_case(
         try:
             store.record_created_alert(alert.alert_id, case_id)
         except OSError as e:
+            # The ledger is a local file in every mode, and an OSError is
+            # the failure a local file has.
             log.warning(
                 "Opened alert %s but failed to record its provenance (%s); "
                 "a later ruling on %s may not sync.",
                 case_id, e, alert.alert_id,
+            )
+        except Exception as e:
+            # Anything else is unexpected from a local file, and the text
+            # of an error we do not expect is not known to be safe to show,
+            # so only the class is named.
+            log.warning(
+                "Opened alert %s but failed to record its provenance (%s); "
+                "a later ruling on %s may not sync.",
+                case_id, type(e).__name__, alert.alert_id,
             )
     return case_id
 
@@ -839,6 +869,12 @@ async def _maybe_notify(
         log.info("Notified webhook (%s)", reason)
     except RuntimeError as e:
         log.warning("Webhook notification failed: %s", e)
+    except Exception as e:
+        # By now the alert is acknowledged and recorded as completed, so a
+        # failure that escaped here would be logged as the alert's own and
+        # promise a retry that never comes. Only the class is named: the
+        # text of an error that is not our own may quote the URL.
+        log.warning("Webhook notification failed: %s", type(e).__name__)
 
 
 def positive_int(what: str):
@@ -1727,13 +1763,19 @@ async def _page_watch_health(text: str) -> None:
             "summary": text,
         })
         log.warning("HEALTH: paged webhook — %s", text)
+    except RuntimeError as e:
+        log.error("HEALTH: could not page webhook (%s) — %s", e, text)
     except Exception as e:
         # Broad on purpose: this is the best-effort path of last resort,
         # and anything escaping here would kill the loop at the exact
         # moment it first tried to report sickness — httpx.InvalidURL from
         # a typo'd WEBHOOK_URL is not an httpx.HTTPError, so the narrower
         # RuntimeError-only catch did exactly that (review catch).
-        log.error("HEALTH: could not page webhook (%s) — %s", e, text)
+        # Only the class is named: the text of an error that is not our
+        # own may quote WEBHOOK_URL, as idna's does for a host label.
+        log.error(
+            "HEALTH: could not page webhook (%s) — %s", type(e).__name__, text
+        )
 
 
 class WatchdogExit(SystemExit):
@@ -2090,8 +2132,16 @@ async def _work_queue(
                     }
                     _print_rulings(changed, known)
                     await _annotate_elastic(changed, stop=stop)
-            except Exception as e:
+            except RuntimeError as e:
                 log.warning("Feedback sync failed (will retry): %s", e)
+            except Exception as e:
+                # This line comes back at every sync. Only the class is
+                # named: the text of an error that is not our own may quote
+                # THEHIVE_URL, as InvalidURL does with the head of a password
+                # that holds a raw "/".
+                log.warning(
+                    "Feedback sync failed (will retry): %s", type(e).__name__
+                )
             if lease is not None:
                 lease.stamp()
         await _run_watch_cycle(
@@ -2260,12 +2310,18 @@ _FIXED_REASONS = frozenset({
     "Relative URLs cannot have a path starting with '//'",
     "Relative URLs cannot have a path starting with ':'",
 })
+# The names httpx 0.29.0 can put in a component slot: the keys its urlparse
+# validates (httpx/_urlparse.py:140-149).
+_COMPONENT_NAME = "(?:scheme|authority|path|query|fragment|userinfo|host|port)"
 _FIXED_COMPONENT = re.compile(
-    r"URL component '[A-Za-z_]+' too long|Invalid URL component '[A-Za-z_]+'"
+    f"URL component '{_COMPONENT_NAME}' too long"
+    f"|Invalid URL component '{_COMPONENT_NAME}'"
 )
-# One control character and where it sits: the two shapes of httpx 0.29.0.
+# Every slot takes only those names, here and above, because an open slot
+# would pass whole a later httpx message that puts something else there,
+# such as part of the value.
 _CONTROL_CHARACTER = re.compile(
-    r"Invalid non-printable ASCII character in URL(?: [A-Za-z_]+ component)?,"
+    f"Invalid non-printable ASCII character in URL(?: {_COMPONENT_NAME} component)?,"
     r" '(?:\\t|\\n|\\r|\\x[0-9a-f]{2})' at position [0-9]+\."
 )
 
@@ -2400,12 +2456,24 @@ async def _run_watch(args: argparse.Namespace) -> None:
 
         reason = None
         try:
-            httpx.URL(settings.WEBHOOK_URL)
+            port = httpx.URL(settings.WEBHOOK_URL).port
         except httpx.InvalidURL as e:
             reason = _webhook_url_reason(e, settings.WEBHOOK_URL)
+        except UnicodeError:
+            # A byte that is not UTF-8 reaches Python as a lone surrogate.
+            # In the user name, password, path or query, httpx fails to
+            # encode it with a UnicodeEncodeError, not an InvalidURL; in the
+            # host or the port it raises the InvalidURL handled above.
+            reason = "it holds a byte that is not valid UTF-8", ""
+        else:
+            # httpx accepts any integer as the port, and at page time the
+            # connect fails for one outside this range, with an
+            # OverflowError inside an ExceptionGroup.
+            if port is not None and not 0 <= port <= 65535:
+                reason = "its port is outside 0 to 65535", ""
         if reason:
-            # Outside the except block, so the SystemExit has no
-            # __context__ holding the InvalidURL, which quotes the value.
+            # Outside the except blocks, so the SystemExit has no
+            # __context__ holding the error: an InvalidURL quotes the value.
             log.error(
                 "WEBHOOK_URL is not a usable URL (%s). Its value is not "
                 "shown, because a webhook URL holds its own secret.%s",

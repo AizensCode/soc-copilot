@@ -1,12 +1,17 @@
 """Unit tests for the TheHive case-management output (API-free).
 
 `investigation_to_alert` is a pure function checked against the payload
-shape in TheHive 5's OpenAPI spec; the HTTP layer uses MockTransport. No
-TheHive server and no Anthropic API are involved.
+shape in TheHive 5's OpenAPI spec; the HTTP layer uses MockTransport. The
+`--sync-feedback` tests instead drive cli(), or `_run_sync_feedback` for an
+interrupt, with TheHive faked at `httpio.request`, or with httpx refusing
+the URL before any transport. No TheHive server and no Anthropic API are
+involved.
 
     uv run pytest tests/test_casemgmt.py -v
 """
+import asyncio
 import json
+import logging
 from dataclasses import replace
 
 import httpx
@@ -28,6 +33,7 @@ from soc_copilot.models import (
     Pivot,
     SigmaMatch,
 )
+from tests.test_watch import FEEDBACK_QUERY, SYNC_FAILURES, M, _thehive_answers
 
 
 @pytest.fixture(autouse=True)
@@ -340,6 +346,116 @@ async def test_read_paths_translate_outages_too():
         await _client(_unreachable)._query("cases", {})
     with pytest.raises(RuntimeError, match="unreachable"):
         await _client(_unreachable)._get_case("~1")
+
+
+def _sync_feedback_from_the_command_line(tmp_path, monkeypatch, capsys):
+    """`soc-copilot --sync-feedback` through the real cli() and parser, on
+    a local store in tmp_path, with text logging at DEBUG. Returns the
+    exit status and what the run wrote to stdout and stderr."""
+    import dataclasses
+
+    import soc_copilot.config as config_mod
+    import soc_copilot.main as main
+    from soc_copilot.history import AlertHistoryStore
+
+    store = AlertHistoryStore(tmp_path / "investigations.jsonl")
+    monkeypatch.setattr("soc_copilot.history.open_store", lambda *a, **k: store)
+    monkeypatch.setattr(
+        config_mod, "settings",
+        dataclasses.replace(
+            config_mod.Settings(), LOG_FORMAT="text", LOG_LEVEL="DEBUG"
+        ),
+    )
+    monkeypatch.setattr(main.sys, "argv", ["soc-copilot", "--sync-feedback"])
+    logger = logging.getLogger("soc_copilot")
+    saved_handlers, saved_level = list(logger.handlers), logger.level
+    try:
+        with pytest.raises(SystemExit) as exc:
+            main.cli()
+    finally:
+        logger.handlers = saved_handlers
+        logger.setLevel(saved_level)
+    out, err = capsys.readouterr()
+    # The exit carries no error along.
+    assert exc.value.__context__ is None
+    assert exc.value.__cause__ is None
+    return exc.value.code, out, err
+
+
+def _problems(caplog) -> list[tuple[int, str]]:
+    return [
+        (r.levelno, r.getMessage())
+        for r in caplog.records if r.levelno >= logging.WARNING
+    ]
+
+
+@pytest.mark.parametrize(("answer", "url", "name"), SYNC_FAILURES)
+def test_sync_feedback_ends_in_one_line_naming_the_class_of_an_error_not_ours(
+    tmp_path, monkeypatch, caplog, capsys, answer, url, name
+):
+    """Anything but a RuntimeError went past _run_sync_feedback and cli(),
+    and the run ended in a traceback, which prints the error's text.
+    InvalidURL quotes the head of a password that holds a raw "/"."""
+    caplog.set_level(logging.DEBUG)
+    sent, _ = _thehive_answers(monkeypatch, answer, url)
+
+    code, out, err = _sync_feedback_from_the_command_line(
+        tmp_path, monkeypatch, capsys
+    )
+
+    assert code == 1
+    assert sent == [("POST", f"{url}{FEEDBACK_QUERY}")]
+    assert _problems(caplog) == [
+        (logging.ERROR, f"Feedback sync failed: {name}")
+    ]
+    assert err == f"Feedback sync failed: {name}\n"
+    assert out == ""
+    for printed in (out, err, caplog.text):
+        # Lower case too: httpx lowercases a host, and an error can quote one.
+        assert M.lower() not in printed.lower()
+        assert "Traceback" not in printed
+
+
+def test_sync_feedback_keeps_its_line_for_a_runtimeerror(
+    tmp_path, monkeypatch, caplog, capsys
+):
+    async def refused(method, url, **kwargs):
+        raise httpx.ConnectError("connection refused")
+
+    _thehive_answers(monkeypatch, refused)
+
+    code, out, err = _sync_feedback_from_the_command_line(
+        tmp_path, monkeypatch, capsys
+    )
+
+    assert code == 1
+    assert _problems(caplog) == [(
+        logging.ERROR,
+        "TheHive was unreachable for query 'feedback-alerts': "
+        "connection refused",
+    )]
+    assert err == (
+        "TheHive was unreachable for query 'feedback-alerts': "
+        "connection refused\n"
+    )
+    assert out == ""
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, asyncio.CancelledError])
+async def test_a_sync_feedback_stopped_by_ctrl_c_or_a_cancel_is_not_swallowed(
+    tmp_path, monkeypatch, error
+):
+    from soc_copilot.history import AlertHistoryStore
+    from soc_copilot.main import _run_sync_feedback
+
+    async def stopped(method, url, **kwargs):
+        raise error()
+
+    _thehive_answers(monkeypatch, stopped)
+    store = AlertHistoryStore(tmp_path / "investigations.jsonl")
+    monkeypatch.setattr("soc_copilot.history.open_store", lambda *a, **k: store)
+    with pytest.raises(error):
+        await _run_sync_feedback()
 
 
 def test_unconfigured_client_raises_helpfully(monkeypatch):

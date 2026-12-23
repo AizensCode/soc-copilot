@@ -271,11 +271,14 @@ def investigation_to_alert(
 class TheHiveClient:
     """Create TheHive alerts from investigations.
 
-    Every HTTP failure leaves this class as a RuntimeError — a status the
-    server returned and a connection it never answered alike. That single
-    exception type IS the contract the never-fatal callers catch on, so a
-    channel that leaks a raw transport error silently breaks their promise
-    (`notify.py` translates the same way, for the same reason).
+    Every HTTP failure this class can translate leaves it as a
+    RuntimeError, a status the server returned and a connection it never
+    answered alike, and the never-fatal callers show that error's text
+    (`notify.py` translates the same way). Some failures still leave as
+    another class: a 2xx that is not JSON or not the shape read here, an
+    error answer whose text cannot be decoded, a port outside 0 to 65535,
+    a THEHIVE_URL httpx cannot parse. The callers catch those too and name
+    only the class, because such an error's text may quote THEHIVE_URL.
     """
 
     def __init__(

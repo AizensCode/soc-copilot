@@ -122,14 +122,19 @@ class WebhookClient:
         self._client = client
 
     async def post(self, payload: dict) -> None:
-        """POST the payload; raises RuntimeError on HTTP failure. The
-        caller treats notification as never-fatal and catches.
+        """POST the payload. An HTTP failure it can translate, a status or
+        a transport error, raises RuntimeError with no chain. Some failures
+        get out as their own class: an error page whose text cannot be
+        decoded, a port outside 0 to 65535 (an ExceptionGroup), a host idna
+        refuses. The caller treats notification as never-fatal and catches
+        them all.
 
         Marked replayable although a page is not idempotent: this
         channel only ever fires for escalations and campaigns, so the
         failure cost is asymmetric — a duplicate page is an apology, a
         lost 03:00 page is the reason the channel exists.
         """
+        error = refused = None
         try:
             await httpio.request(
                 "POST",
@@ -140,9 +145,19 @@ class WebhookClient:
                 json=payload,
             )
         except httpx.HTTPStatusError as e:
-            raise RuntimeError(
-                f"Webhook returned HTTP {e.response.status_code}: "
-                f"{e.response.text[:200]}"
-            ) from e
+            refused = e.response
         except httpx.HTTPError as e:
-            raise RuntimeError(f"Webhook POST failed: {e}") from e
+            error = f"Webhook POST failed: {e}"
+        if refused is not None:
+            # Read here, not in the except: reading the text of a page in a
+            # charset that cannot decode it raises, and raised there that
+            # error would carry the HTTPStatusError as its __context__.
+            error = (
+                f"Webhook returned HTTP {refused.status_code}: "
+                f"{refused.text[:200]}"
+            )
+        if error is not None:
+            # Outside the except blocks, so that neither __cause__ nor
+            # __context__ holds the httpx error: an HTTPStatusError's text
+            # holds the whole URL, user name and password included.
+            raise RuntimeError(error)

@@ -7,11 +7,13 @@ acknowledgements becomes the noise it exists to cut.
 
     uv run pytest tests/test_notify.py -v
 """
+import traceback
 from datetime import datetime, timezone
 
 import httpx
 import pytest
 
+from soc_copilot import httpio
 from soc_copilot.models import Alert, Correlation, Investigation
 from soc_copilot.notify import WebhookClient, build_notification, should_notify
 
@@ -141,3 +143,68 @@ async def test_http_error_becomes_runtime_error_for_never_fatal_callers():
     )
     with pytest.raises(RuntimeError, match="HTTP 500"):
         await client.post({"text": "hi"})
+
+
+M = "MADEUPKEY"
+# Made up, with the marker in the user name, password, path and query. Kept
+# off the line that calls post(), because a traceback prints that line.
+_HOOK = f"https://{M}USER:{M}PASS@hooks.example.invalid/services/{M}PATH?sig={M}QUERY"
+
+
+def _hook_client(handler) -> WebhookClient:
+    return WebhookClient(
+        url=_HOOK,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+
+def _assert_raised_unchained(err: RuntimeError, message: str) -> None:
+    assert str(err) == message
+    assert M not in "".join(traceback.format_exception(err))
+    assert err.__cause__ is None
+    assert err.__context__ is None
+
+
+async def test_an_http_error_is_raised_with_no_chain_that_holds_the_url():
+    """An HTTPStatusError's own text holds the whole URL, user name and
+    password included, so the RuntimeError must not carry it along."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, text="no such hook")
+
+    with pytest.raises(RuntimeError) as info:
+        await _hook_client(handler).post({"text": "hi"})
+    _assert_raised_unchained(info.value, "Webhook returned HTTP 404: no such hook")
+
+
+@pytest.mark.parametrize(("status", "charset"), [(500, "rot13"), (404, "base64")])
+async def test_an_error_page_whose_text_cannot_be_decoded_leaves_no_chain(
+    status, charset
+):
+    """Reading such a page's text raises. Raised inside the except, that
+    error would carry the HTTPStatusError, whose text holds the whole URL,
+    user name and password included. The class is the codec's, so it is
+    not pinned."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status, headers={"content-type": f"text/plain; charset={charset}"},
+            content=b"upstream boom",
+        )
+
+    with pytest.raises(Exception) as info:
+        await _hook_client(handler).post({"text": "hi"})
+    err = info.value
+    assert M not in "".join(traceback.format_exception(err))
+    assert not isinstance(err, httpx.HTTPStatusError)
+    assert err.__cause__ is None
+    assert err.__context__ is None
+
+
+async def test_a_connect_error_is_raised_with_no_chain(monkeypatch):
+    monkeypatch.setattr(httpio, "BACKOFF_SECONDS", 0)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    with pytest.raises(RuntimeError) as info:
+        await _hook_client(handler).post({"text": "hi"})
+    _assert_raised_unchained(info.value, "Webhook POST failed: connection refused")
