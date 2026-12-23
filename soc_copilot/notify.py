@@ -134,7 +134,7 @@ class WebhookClient:
         failure cost is asymmetric — a duplicate page is an apology, a
         lost 03:00 page is the reason the channel exists.
         """
-        error = None
+        error = refused = None
         try:
             await httpio.request(
                 "POST",
@@ -145,12 +145,17 @@ class WebhookClient:
                 json=payload,
             )
         except httpx.HTTPStatusError as e:
-            error = (
-                f"Webhook returned HTTP {e.response.status_code}: "
-                f"{e.response.text[:200]}"
-            )
+            refused = e.response
         except httpx.HTTPError as e:
             error = f"Webhook POST failed: {e}"
+        if refused is not None:
+            # Read here, not in the except: reading the text of a page in a
+            # charset that cannot decode it raises, and raised there that
+            # error would carry the HTTPStatusError as its __context__.
+            error = (
+                f"Webhook returned HTTP {refused.status_code}: "
+                f"{refused.text[:200]}"
+            )
         if error is not None:
             # Outside the except blocks, so that neither __cause__ nor
             # __context__ holds the httpx error: an HTTPStatusError's text

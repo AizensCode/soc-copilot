@@ -505,6 +505,11 @@ async def _json_list_200(method, url, **kwargs):
     return httpx.Response(200, json=[], request=httpx.Request(method, url))
 
 
+async def _json_object_200(method, url, **kwargs):
+    """A 200 whose JSON is an object where the feedback sync reads a list."""
+    return httpx.Response(200, json={"x": 1}, request=httpx.Request(method, url))
+
+
 def _thehive_answers(monkeypatch, answer, url="https://thehive.test:9000"):
     """TheHive configured with made-up values, each request to it recorded
     and answered by `answer` (None keeps the real transport), and a webhook
@@ -904,9 +909,10 @@ def test_should_sync_feedback_never_starts_a_sync_after_a_stop():
 MARKED_THEHIVE_URL = f"https://{M}USER:{M}PASS@thehive.test:9000/{M}PATH"
 FEEDBACK_QUERY = "/api/v1/query?name=feedback-alerts"
 
-# What the feedback sync's first read can raise past TheHiveClient, and the
-# class each one is. The last two fail while httpx reads THEHIVE_URL, before
-# any transport. A raw "/" in a password ends the authority early, so httpx
+# What the feedback sync can raise past TheHiveClient, from its first read or
+# from fetch_dispositions reading what that read returned, and the class each
+# one is. The last two fail while httpx reads THEHIVE_URL, before any
+# transport. A raw "/" in a password ends the authority early, so httpx
 # reads the password's head as the port, and its error quotes that head. A
 # port that is text is quoted as it stands.
 SYNC_FAILURES = [
@@ -917,6 +923,10 @@ SYNC_FAILURES = [
     pytest.param(
         _not_found_in_base64, MARKED_THEHIVE_URL, "AssertionError",
         id="base64-404",
+    ),
+    pytest.param(
+        _json_object_200, MARKED_THEHIVE_URL, "AttributeError",
+        id="json-object-200",
     ),
     pytest.param(
         None, f"https://u:{M}PASS/x@thehive.test", "InvalidURL",

@@ -10,6 +10,7 @@ if it persists, a non-zero exit a supervisor can act on.
 import asyncio
 import logging
 
+import httpx
 import pytest
 
 from soc_copilot.main import (
@@ -240,8 +241,18 @@ async def test_exit_goodbye_page_carries_text_too(monkeypatch):
     assert "exiting" in payload["text"]
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.InvalidURL("Invalid port: 'notaport'"),
+        # Neither an InvalidURL nor a ValueError: an error page whose text
+        # cannot be decoded can raise one while post() reads it.
+        TypeError("sequence item 0: expected str instance, bytes found"),
+    ],
+    ids=["invalid-url", "type-error"],
+)
 async def test_a_webhook_raising_a_non_runtimeerror_never_kills_the_loop(
-    monkeypatch, caplog
+    monkeypatch, caplog, error
 ):
     """httpx.InvalidURL subclasses Exception, not HTTPError, so it walked
     straight past a RuntimeError-only catch and crashed the entire watch
@@ -250,12 +261,12 @@ async def test_a_webhook_raising_a_non_runtimeerror_never_kills_the_loop(
     best-effort by contract: NOTHING may escape it."""
     _configure_webhook(monkeypatch)
 
-    async def invalid_url(self, payload):
-        raise ValueError("Invalid port: 'notaport'")
+    async def raising(self, payload):
+        raise error
 
-    monkeypatch.setattr(_CapturingWebhook, "post", invalid_url)
+    monkeypatch.setattr(_CapturingWebhook, "post", raising)
     await _act_on_watch_health("page", 3)           # must not raise
-    assert "could not page webhook" in caplog.text
+    assert f"could not page webhook ({type(error).__name__})" in caplog.text
 
 
 async def test_exit_action_pages_then_raises_a_nonzero_systemexit(monkeypatch):

@@ -376,6 +376,10 @@ def _sync_feedback_from_the_command_line(tmp_path, monkeypatch, capsys):
         logger.handlers = saved_handlers
         logger.setLevel(saved_level)
     out, err = capsys.readouterr()
+    # The exit carries no error along: the error's text or its chain can
+    # quote THEHIVE_URL.
+    assert exc.value.__context__ is None
+    assert exc.value.__cause__ is None
     return exc.value.code, out, err
 
 

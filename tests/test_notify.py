@@ -176,6 +176,29 @@ async def test_an_http_error_is_raised_with_no_chain_that_holds_the_url():
     _assert_raised_unchained(info.value, "Webhook returned HTTP 404: no such hook")
 
 
+@pytest.mark.parametrize(("status", "charset"), [(500, "rot13"), (404, "base64")])
+async def test_an_error_page_whose_text_cannot_be_decoded_leaves_no_chain(
+    status, charset
+):
+    """Reading such a page's text raises. Raised inside the except, that
+    error would carry the HTTPStatusError, whose text holds the whole URL,
+    user name and password included. The class is the codec's, so it is
+    not pinned."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status, headers={"content-type": f"text/plain; charset={charset}"},
+            content=b"upstream boom",
+        )
+
+    with pytest.raises(Exception) as info:
+        await _hook_client(handler).post({"text": "hi"})
+    err = info.value
+    assert M not in "".join(traceback.format_exception(err))
+    assert not isinstance(err, httpx.HTTPStatusError)
+    assert err.__cause__ is None
+    assert err.__context__ is None
+
+
 async def test_a_connect_error_is_raised_with_no_chain(monkeypatch):
     monkeypatch.setattr(httpio, "BACKOFF_SECONDS", 0)
 

@@ -742,17 +742,24 @@ async def _run_sync_feedback() -> None:
 
     store = open_store()
     known = {r["alert_id"] for r in store.iter_records()}
+    failed = False
     try:
         changed, total, rejected = await sync_dispositions(TheHiveClient(), store)
     except RuntimeError as e:
         log.error("%s", e)
-        sys.exit(1)
+        failed = True
     except Exception as e:
         # Escaping, it would end the run in a traceback, which prints its
         # text and its chain: InvalidURL quotes part of THEHIVE_URL, and an
         # error raised while reading a 404 is chained to the HTTPStatusError,
         # whose text holds the whole URL. So only the class is named.
         log.error("Feedback sync failed: %s", type(e).__name__)
+        failed = True
+    if failed:
+        # Outside the except blocks, so the SystemExit has no __context__
+        # holding the error. Its text or its chain can quote THEHIVE_URL:
+        # our own RuntimeError is raised from the httpx error, and an
+        # HTTPStatusError's text holds the whole URL.
         sys.exit(1)
     if rejected:
         _print_rejected_rulings(rejected)
