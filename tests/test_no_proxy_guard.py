@@ -1,17 +1,20 @@
 """A client that cannot be built because of a no_proxy entry or a proxy value
-gives one line that names the setting and no part of its value (no API, and
-no network beyond a loopback port that refuses).
+gives one line that names the setting and no part of any value but the
+no_proxy entry it names, escaped (no API, and no network beyond a loopback
+port that refuses).
 
 anthropic 2.20.0 turns each no_proxy host name into a pattern and hands it to
 httpx2 2.18.1, which refuses a punycode name (one with xn--) or a name with a
 letter outside ASCII while the client is being built. Building a client opens
-no connection, the keys are made up, and the stand-in errors quote the key
-and the proxy URL, so a message that passed one on would show them.
+no connection, the keys are made up, and the stand-in errors that reach a
+guard quote the key, a proxy URL or the marker, so a message that passed one
+on would show it.
 
 That client, and the plain httpx client httpio builds for a request, refuse
 other values while they are built too, such as a raw "/" in a proxy password
 or a proxy scheme they do not know, and their errors can quote part of the
-value. The values here hold the marker MADEUPKEY in every part that could.
+value. The keys and passwords in the settings here hold the marker MADEUPKEY,
+and so do some user names and hosts.
 
     uv run pytest tests/test_no_proxy_guard.py -v
 """
@@ -92,7 +95,7 @@ def unread_request(error_class: str, names: str) -> str:
 
 
 def described(variable: str, what: str) -> str:
-    """Task 1's line for an entry it describes instead of quoting."""
+    """The no_proxy line for an entry it describes instead of quoting."""
     return (
         f"{variable} lists {what}, which the Anthropic client cannot read, so "
         "the Claude client could not be built. Remove that entry from "
@@ -101,7 +104,7 @@ def described(variable: str, what: str) -> str:
 
 
 def request_sentence(variable: str, what: str) -> str:
-    """Task 1's line from httpio, where the request was not sent."""
+    """The no_proxy line from httpio, where the request was not sent."""
     return (
         f"{variable} lists {what}, which the HTTP client cannot read, so the "
         "request was not sent. Remove that entry from "
@@ -151,8 +154,8 @@ def test_the_helper_finds_the_entry_and_its_variable(
 
 
 def test_without_punycode_only_a_letter_outside_ascii_counts(monkeypatch):
-    """Plain httpx builds with a punycode entry, so Task 2's caller asks only
-    about the other kind."""
+    """Plain httpx builds with a punycode entry, so build_client's guard asks
+    only about the other kind."""
     monkeypatch.setenv("no_proxy", PUNY)
     assert httpio.no_proxy_entry(punycode=False) is None
     monkeypatch.setenv("no_proxy", f"{PUNY},{ACCENTED}")
@@ -272,7 +275,7 @@ def _invalid_codepoint(text: str) -> Exception:
     return idna.core.InvalidCodepoint(text)
 
 
-def _vendored_invalid_url(text: str) -> Exception:
+def _httpx2_invalid_url(text: str) -> Exception:
     httpx2 = pytest.importorskip("httpx2")
     return httpx2.InvalidURL(text)
 
@@ -283,7 +286,7 @@ def _httpx_invalid_url(text: str) -> Exception:
 
 REFUSALS = {
     "idna": _invalid_codepoint,
-    "httpx2": _vendored_invalid_url,
+    "httpx2": _httpx2_invalid_url,
     "httpx": _httpx_invalid_url,
 }
 
@@ -519,8 +522,8 @@ USER_BARE_ACCENTED = "MADEUPKEYUSER:MADEUPKEYPASS@b\u00fccher.example"
 ])
 def test_the_real_client_gives_one_line_and_no_value(monkeypatch, environment, line):
     """No stand-in. The line names the error's class and the settings that are
-    set, in a fixed order, or Task 1's entry; an entry with a user name in it
-    is described and never quoted. The error's own text quoted the password's
+    set, in a fixed order, or the no_proxy entry; an entry with an @ in it is
+    described and never quoted. The error's own text quoted the password's
     head, the user name or the entry."""
     for variable, value in environment:
         monkeypatch.setenv(variable, value)
@@ -777,17 +780,19 @@ def _refuse_at(monkeypatch, site: str, error: Exception) -> None:
 
 
 def _scheme_error() -> ValueError:
-    """The error both clients raise for a proxy scheme they do not know, with
-    the proxy URL quoted as they quote it."""
+    """A stand-in for the error both clients raise for a proxy scheme they do
+    not know. It quotes the whole proxy URL, password included, which is more
+    than they do."""
     return ValueError(f"Unknown scheme for proxy URL {PROXY!r}")
 
 
 @pytest.mark.parametrize("site", SITES)
 async def test_an_unknown_proxy_scheme_is_not_blamed_on_a_no_proxy_entry(monkeypatch, site):
-    """No stand-in. Both clients build their proxies before they read
-    no_proxy, so the scheme error comes first, beside an entry the helper
-    names for both. The line names the proxy setting that is set, and neither
-    no_proxy nor an entry of it. The error's own text quoted the user name."""
+    """No stand-in. Both clients build their proxies before they parse
+    no_proxy's entries, so the scheme error comes first, beside an entry the
+    helper names for both. The line names the proxy setting that is set, and
+    neither no_proxy nor an entry of it. The error's own text quoted the user
+    name."""
     monkeypatch.setenv("HTTPS_PROXY", FTP_PROXY)
     monkeypatch.setenv("no_proxy", f"{READ},{ACCENTED}")
     with pytest.raises(RuntimeError) as caught:
@@ -905,8 +910,9 @@ ALERT = {
 
 def _settings_for_a_start(monkeypatch, tmp_path):
     """A real Settings with every value a start reads set here, so neither the
-    environment nor a .env file changes what the test sees. Each module that
-    holds its own reference gets it."""
+    environment nor a .env file changes what the test sees. config, elastic
+    and claude_client get it; a start these tests drive fails before any
+    other module uses its own."""
     settings = dataclasses.replace(
         config_mod.Settings(),
         ANTHROPIC_KEY=KEY,
@@ -979,11 +985,12 @@ def test_a_line_break_in_the_entry_stays_on_one_line(monkeypatch, capsys, tmp_pa
     assert "Traceback" not in out + err
 
 
-def test_a_proxy_password_with_a_raw_slash_stops_a_watch_in_one_line(
+def test_a_proxy_password_with_a_raw_slash_stops_a_watch_with_one_configuration_line(
     monkeypatch, capsys, tmp_path
 ):
     """The real client and the real parser: --watch builds the Claude client
-    before it sends anything."""
+    before it sends anything. A real process may also print anthropic's
+    __del__ block, which holds no value."""
     _settings_for_a_start(monkeypatch, tmp_path)
     monkeypatch.setenv("HTTPS_PROXY", SLASHED_PROXY)
     code, out, err = _start(monkeypatch, capsys, ["--watch"])

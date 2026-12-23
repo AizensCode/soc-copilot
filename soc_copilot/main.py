@@ -1172,7 +1172,7 @@ async def _run_elastic(args: argparse.Namespace) -> None:
     log.info("Fetching up to %d open detection alerts from Elastic...", limit)
     # An Elasticsearch that does not answer, or a URL httpx refuses, ends the
     # command in one line. A RuntimeError, such as an HTTP error status or a
-    # client that cannot be built, still goes to cli(), and an error from
+    # client that cannot be built, still goes to cli(), and a ValueError from
     # parsing the answer (resp.json()) still goes out as it is.
     failure = None
     try:

@@ -3,11 +3,12 @@ cannot be reached or httpx refuses the URL (no API, no Claude call, and no
 network beyond a loopback port that refuses).
 
 ELASTIC_URL may hold a user name and password, and httpx's errors can quote
-part of it, so the line names ELASTIC_URL and the error's class and quotes
-neither. A RuntimeError, such as an HTTP error status or a client that cannot
-be built, still reaches cli()'s one line, and an error from parsing the answer
-(resp.json()) still goes out as it is. The keys, the URL's user name and
-password, and the stand-in errors hold the marker MADEUPKEY.
+part of it, so the line names ELASTIC_URL, and the error's class unless it is
+an InvalidURL, and quotes neither. A RuntimeError, such as an HTTP error
+status or a client that cannot be built, still reaches cli()'s one line, and
+a ValueError from parsing the answer (resp.json()) still goes out as it is.
+The keys, the URL's user name and password, and the stand-in httpx errors
+hold the marker MADEUPKEY.
 
     uv run pytest tests/test_from_elastic_unreachable.py -v
 """
@@ -176,12 +177,11 @@ def test_a_fetch_httpx_stops_gives_one_line_and_not_the_errors_text(
     _assert_one_line(exited, out, err, line)
 
 
-def test_a_no_proxy_entry_the_client_cannot_read_still_gives_task_2s_line(
+def test_a_no_proxy_entry_the_client_cannot_read_still_gives_the_no_proxy_line(
     monkeypatch, capsys
 ):
     """No stand-in: the client for the fetch is built for real and refuses the
-    entry, and httpio's RuntimeError for it reaches cli() as before. Passes on
-    the commit before this change, where Task 2 already gives the line."""
+    entry, and httpio's RuntimeError for it reaches cli() as before."""
     monkeypatch.setenv("no_proxy", ACCENTED)
     exited, out, err = _run(monkeypatch, capsys, "--from-elastic", "1")
     assert exited.code == 1
@@ -414,7 +414,8 @@ async def test_an_httpx_error_outside_the_two_calls_goes_out_as_it_is(
 ):
     """Only the fetch and the push are wrapped, so an error from the
     investigation or from the case, which talk to other services, is never
-    blamed on Elasticsearch. The push here succeeds."""
+    blamed on Elasticsearch. The push's stand-in succeeds, so the case row
+    gets as far as the case."""
     _fetch_and_investigate(monkeypatch, 1)
 
     async def push(self, alert, investigation, auto_closed=False, closure_reason=None):

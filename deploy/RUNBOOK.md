@@ -529,18 +529,24 @@ hold a password. Remove that entry from it wherever soc-copilot runs
 (`.env`, a compose `environment:` entry, a systemd `Environment=` line or
 the shell) and restart. Any other proxy value the clients cannot read,
 such as a raw `/` in a password in `HTTPS_PROXY`, stops soc-copilot with
-one line that names the error and the settings that are set, and none of
-their values, when a client built at startup cannot read it. For a proxy
-URL whose scheme the clients do not know, such as `ftp://`, that line
-names only the proxy URL settings that are set. Under `--watch`, a value
-only the HTTP client refuses, such as `http://xn--x.example` in
-`no_proxy`, stops soc-copilot this way only with `--lease` or
-`HISTORY_BACKEND=elastic`, which build an HTTP client before the
-`Watching ...` line. Without either, the watch starts and each poll cycle
-logs that line. The watchdog's pages fail with it too
-(`HEALTH: could not page webhook (...)`), so nobody is paged, and the
-loop runs until the watchdog ends it with `Watch loop exiting: ...` and
-exit code 2. Check each setting the line names in those same places and
+one line that names the error and the settings that are set in their
+usual spellings (such as `HTTPS_PROXY` and `https_proxy`), or all of them
+when none of those is set, and none of their values, when a client built
+at startup cannot read it. For a proxy URL whose scheme the clients do
+not know, such as `ftp://`, that line names only the proxy URL settings,
+by the same rule. Anthropic's client may also print an
+`Exception ignored in: <function AsyncHttpxClientWrapper.__del__ ...>`
+block that ends in `has no attribute '_state'`. It holds no value and
+needs no action. Under `--watch`, a value only the HTTP client refuses,
+such as `http://xn--x.example` in `no_proxy`, stops soc-copilot this way
+only with `--lease` or `HISTORY_BACKEND=elastic`, which build an HTTP
+client before the `Watching ...` line. Without either, the watch starts
+and each poll cycle logs the same one line after
+`Poll cycle failed (retrying in ...):`. If `WEBHOOK_URL` is set, the
+watchdog's pages fail with it too
+(`HEALTH: could not page webhook (...)`), so nobody is paged. The loop
+runs until the watchdog ends it with `Watch loop exiting: ...` and exit
+code 2. Check each setting the line names in those same places and
 restart.
 
 **The history files are the copilot's memory.** Losing them loses
@@ -559,7 +565,7 @@ secrets, not with the data).
 | Code | Meaning | Right response |
 |---|---|---|
 | 0 | clean end: one-shot commands, and a **drained stop** of `--watch` (SIGTERM finished the in-flight alert and exited) | none |
-| 1 | configuration error (missing/invalid key, bad `WEBHOOK_URL`) — printed as one line, at startup. With `HISTORY_BACKEND=elastic`, a memory index that cannot be reached at startup lands here too: the desk refuses to begin with no memory rather than begin with a blank one. With `--lease`, so do a lease setting that breaks a rule and a lease index the key may not use, each on a line beginning `--lease:`. For the lease, a cluster that cannot be reached is an outage and not a configuration error: the watcher starts standing by and pages as in any outage | fix `.env`, start again. If the message names the memory index, the cluster is the problem — the supervisor will keep retrying until the start limit turns it into a failed unit. If it names the lease index, give the key the privileges it lists, or fix the setting it names: `ELASTIC_URL`, `ELASTIC_API_KEY` or a proxy variable |
+| 1 | configuration error (missing/invalid key, bad `WEBHOOK_URL`) — printed as one line, at startup. With `HISTORY_BACKEND=elastic`, a memory index that cannot be reached at startup lands here too: the desk refuses to begin with no memory rather than begin with a blank one. With `--lease`, so do a lease setting that breaks a rule and a lease index the key may not use, each on a line beginning `--lease:`. For the lease, a cluster that cannot be reached is an outage and not a configuration error: the watcher starts standing by and pages as in any outage. `--from-elastic` also exits 1 with one line when it cannot fetch from Elasticsearch, httpx refuses `ELASTIC_URL`, or a push fails; check that Elasticsearch is running and that `ELASTIC_URL` is right | fix `.env`, start again. If the message names the memory index, the cluster is the problem — the supervisor will keep retrying until the start limit turns it into a failed unit. If it names the lease index, give the key the privileges it lists, or fix the setting it names: `ELASTIC_URL`, `ELASTIC_API_KEY` or a proxy variable |
 | 2 | four causes, told apart by what comes just before the exit: an **instant** exit 2 with a usage message is argparse rejecting a flag (fix the command); `Watch loop exiting: ...` after ~30 minutes is **the watchdog giving up** on systemic failure (fetch crashing, 2+ distinct alerts all failing, or a lease it cannot confirm); `Standby exiting: ...` after thirty poll intervals is **a standby giving up**, because in none of them could it have taken over; and `The lease renewer is not running ...`, found at the active watcher's next check of the lease, is **a renewer that died**, after which the lease is released for a standby | typo: fix the flag. The others: the supervisor restarts it; if it exits 2 again, read the log (stderr — `journalctl`/`docker logs` capture it): the active watcher prints its cause every cycle, and a standby names its cause in the `What failed:` sentence of its heartbeat and its `Standby exiting: ...` line. A renewer that died is a bug: keep that log |
 | 130 | operator Ctrl+C | none |
 | 143 | SIGTERM outside a drain: a **second** signal during a watch drain (immediate stop on request), a signal arriving during watch *startup* before the drain handler is installed, or a signal to a one-shot command. In each case the process dies **by** the signal, which systemd counts as a clean stop (no `SuccessExitStatus=` needed) | none — this is what an impatient (or non-watch) stop looks like |
@@ -587,7 +593,8 @@ one message the channel exists for):
   exit countdown is real) or `🤒 soc-copilot watch loop is stuck`
   (one poisoned alert; the page says the process stays up, because it
   does) — check the log (stderr) for the per-cycle cause
-  (`FAILED (will retry next cycle): ...` or `Poll cycle failed: ...`);
+  (`FAILED (will retry next cycle): ...` or
+  `Poll cycle failed (retrying in Ns): ...`);
 - just before an exit-2: a goodbye page saying it is handing over to
   the supervisor.
 

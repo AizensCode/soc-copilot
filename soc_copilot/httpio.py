@@ -116,7 +116,8 @@ async def request(
     config wins, matching the previous per-channel behavior).
     Raises httpx.HTTPStatusError on a non-2xx final answer, or the
     underlying httpx error when transport fails past the policy. A client
-    it cannot build is a RuntimeError, as the module docstring says.
+    it cannot build because a setting holds a value httpx cannot read is a
+    RuntimeError, as the module docstring says.
     """
 
     async def attempt(c: httpx.AsyncClient) -> httpx.Response:
@@ -259,11 +260,12 @@ def tool_refusal(error: Exception, setting: str, key: str | None) -> str:
 
 def printable(text: str) -> str:
     """`text` with each character that str.isprintable() refuses written as
-    repr() writes it, and every other character left as it is. A line break
-    then shows as a backslash and an n, so it cannot split a log line or
-    forge the next one, and a zero-width space or a byte order mark shows
-    as its code. Python counts some characters that show nothing, such as
-    U+3164 and U+2800, as printable, so those stay as they are."""
+    repr() writes it, and every other character left as it is. A newline
+    then shows as a backslash and an n, and every other line break as its
+    own escape, so no line break can split a log line or forge the next one.
+    A zero-width space or a byte order mark shows as its code. Python counts
+    some characters that show nothing, such as U+3164 and U+2800, as
+    printable, so those stay as they are."""
     return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
 
 
@@ -307,16 +309,16 @@ def no_proxy_entry(*, punycode: bool) -> tuple[str, str] | None:
 
 # --- a client that cannot be built --------------------------------------------
 
-# The proxy URL settings, then all the settings a client reads while it is
-# being built, each in the order a line names them. Only the Anthropic client
-# reads ANTHROPIC_BASE_URL.
+# The proxy URL settings, then the settings a line names, each in the order a
+# line names them. Only the Anthropic client reads ANTHROPIC_BASE_URL.
 PROXY_URL_SETTINGS = (
     "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
 )
 BUILD_SETTINGS = ("ANTHROPIC_BASE_URL", *PROXY_URL_SETTINGS, "NO_PROXY", "no_proxy")
 
 # How httpx and httpx2 both begin the ValueError for a proxy URL whose scheme
-# they do not know. The rest of it quotes the URL, user name and all.
+# they do not know. The rest of it quotes the URL, user name and all (the
+# password shows as [secure]).
 UNKNOWN_PROXY_SCHEME = "Unknown scheme for proxy URL"
 
 
