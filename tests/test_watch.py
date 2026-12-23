@@ -482,8 +482,7 @@ async def _html_sign_in_page(method, url, **kwargs):
 
 async def _not_found_in_base64(method, url, **kwargs):
     """A 404 labelled with a codec that turns bytes into bytes, so reading
-    its text raises inside TheHiveClient's handler for HTTP errors
-    (create_alert's in the case step, `_query`'s in the feedback sync)."""
+    its text raises."""
     response = httpx.Response(
         404, headers={"content-type": "text/plain; charset=base64"},
         content=f"no such route {M}BODY".encode(),
